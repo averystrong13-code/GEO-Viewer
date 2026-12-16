@@ -37,7 +37,7 @@
 [hidden] { display: none !important; }
 .printhead, .printsum { display: none; }
 /* While preparing an export, size the map exactly as it will print so tiles load at that size. */
-.printing #map { width: 980px !important; height: 440px !important; flex: none !important; }
+.printing #map { width: 960px !important; height: 440px !important; flex: none !important; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--ink); font-family: var(--font-ui); font-size: 14px; }
 .app { display: grid; grid-template-columns: clamp(320px, 27vw, 440px) 1fr; grid-template-rows: 100%; height: 100%; overflow: hidden; }
@@ -172,15 +172,17 @@ tr.ex td { color: var(--exclude); }
 }
 /* Export / print layout (kept last so it wins over the screen layout) */
 @media print {
-  @page { size: letter landscape; margin: 10mm; }
+  /* No page margin hides the browser's date / URL header and footer; the body adds the margin back. */
+  @page { size: letter landscape; margin: 0; }
   html, body { height: auto; background: #fff; }
+  body { padding: 9mm 10mm; }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .app { display: block; height: auto; overflow: visible; }
   .rail, .topbar, .detail, .status, .tablewrap, .gate, .modal,
   .leaflet-control-zoom, .leaflet-control-layers { display: none !important; }
   .main { display: block; min-height: 0; }
   #mapView { display: block !important; height: auto; }
-  #map { height: 440px !important; width: 980px !important; max-width: 100%; flex: none; border: 1px solid var(--line); }
+  #map { height: 440px !important; width: 960px !important; flex: none; outline: 1px solid var(--line); }
   .printhead { display: grid; gap: 3px; margin-bottom: 4mm; }
   .printhead h1 { font-size: 16pt; }
   .printhead .sub { font-size: 9pt; color: var(--muted); }
@@ -370,7 +372,8 @@ $('signOut').addEventListener('click', () => showGate('Signed out.'));
 const busy = msg => { $('status').hidden = !msg; if (msg) $('statusText').textContent = msg; };
 
 // ---------- map ----------
-const map = L.map('map', { zoomSnap: 0.25 }).setView([39.5, -96], 4);
+// Whole zoom levels keep Google's map tiles at full size: sharper, faster to load and to export.
+const map = L.map('map', { zoomSnap: 1 }).setView([39.5, -96], 4);
 map.attributionControl.addAttribution('Boundaries: US Census TIGER');
 // Base map: Google Maps when config.js has a Maps key, otherwise OpenStreetMap.
 const MAPS_KEY = window.TGV_MAPS_KEY || '';
@@ -926,11 +929,16 @@ function exportPdf() {
   // Wait until the background map has actually drawn its tiles at the print size,
   // then open the print dialog. Google's map takes a few seconds to start up.
   btn.textContent = 'Loading map…';
-  waitForBase(12000).then(() => setTimeout(() => window.print(), 400));
+  waitForBase(EXPORT_MIN_MS, EXPORT_MAX_MS).then(() => setTimeout(() => window.print(), 600));
 }
 let preExport = null;
-// Resolves when every background tile in view has its image loaded (or after maxMs).
-function waitForBase(maxMs) {
+// Export timing, adjustable in config.js: always wait at least the minimum,
+// then until the map has loaded, but never longer than the maximum.
+const EXPORT_MIN_MS = (Number(window.TGV_EXPORT_MIN_SECONDS) || 2) * 1000;
+const EXPORT_MAX_MS = (Number(window.TGV_EXPORT_MAX_SECONDS) || 20) * 1000;
+// Resolves once every background tile in view has loaded and stayed loaded for a
+// moment, after at least minMs, or after maxMs whatever happens.
+function waitForBase(minMs, maxMs) {
   const start = Date.now();
   return new Promise(resolve => {
     let streak = 0;
@@ -942,7 +950,8 @@ function waitForBase(maxMs) {
         tiles.every(t => !t.dataset.pending || t.dataset.pending === '0') &&
         imgs.every(i => i.complete && i.naturalWidth > 0);
       streak = ready ? streak + 1 : 0;
-      if (streak >= 3 || Date.now() - start > maxMs) resolve();
+      const t = Date.now() - start;
+      if ((streak >= 4 && t >= minMs) || t > maxMs) resolve();
       else setTimeout(check, 250);
     };
     setTimeout(check, 500);
