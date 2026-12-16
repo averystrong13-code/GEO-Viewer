@@ -1,4 +1,4 @@
- <!DOCTYPE html>
+<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -26,8 +26,18 @@
     --tiles: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9); color-scheme: dark;
   }
 }
+/* Exports always use the light palette, even when the screen is in dark mode. */
+:root.print-light {
+  --bg: #f3f5f7; --panel: #ffffff; --ink: #17202b; --muted: #5b6776; --line: #d9dfe6;
+  --mapbg: #e8ecf0; --target: #0f6f73; --target-fill: #14898e; --exclude: #b3372b; --radius: #6447b8;
+  --warn-bg: #fff3df; --warn-ink: #8a4b00; --chip: #eef2f5; --sel: #e3f1f1; --tiles: none; --cust: #c25e00; --cust-n: #c25e00; --cust-u: #1f6fb2; --cust-s: #a23a8c; --cust-o: #6b7684;
+  color-scheme: light;
+}
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+.printhead, .printsum { display: none; }
+/* While preparing an export, size the map exactly as it will print so tiles load at that size. */
+.printing #map { width: 980px !important; height: 440px !important; flex: none !important; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--ink); font-family: var(--font-ui); font-size: 14px; }
 .app { display: grid; grid-template-columns: clamp(320px, 27vw, 440px) 1fr; grid-template-rows: 100%; height: 100%; overflow: hidden; }
@@ -160,6 +170,30 @@ tr.ex td { color: var(--exclude); }
   .detail { position: static; width: auto; max-height: none; border-radius: 0; box-shadow: none; border-width: 1px 0 0; }
   .legend { margin-left: 0; }
 }
+/* Export / print layout (kept last so it wins over the screen layout) */
+@media print {
+  @page { size: letter landscape; margin: 10mm; }
+  html, body { height: auto; background: #fff; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .app { display: block; height: auto; overflow: visible; }
+  .rail, .topbar, .detail, .status, .tablewrap, .gate, .modal,
+  .leaflet-control-zoom, .leaflet-control-layers { display: none !important; }
+  .main { display: block; min-height: 0; }
+  #mapView { display: block !important; height: auto; }
+  #map { height: 440px !important; width: 980px !important; max-width: 100%; flex: none; border: 1px solid var(--line); }
+  .printhead { display: grid; gap: 3px; margin-bottom: 4mm; }
+  .printhead h1 { font-size: 16pt; }
+  .printhead .sub { font-size: 9pt; color: var(--muted); }
+  .printhead .keys { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 9pt; margin-top: 2px; }
+  .printhead .keys span { display: inline-flex; align-items: center; gap: 5px; }
+  .printsum { display: block; columns: 4; column-gap: 6mm; font-size: 8pt; margin-top: 3mm; }
+  .printsum > header, .printsum .sec:last-child, .printsum .sec .note { display: none; }
+  .printsum .sec, .printsum .flag, .printsum header { break-inside: avoid; padding: 0 0 3mm; border: 0; background: none; color: var(--ink); }
+  .printsum header .chips { display: none; }
+  .printsum .names { font-size: 8pt; line-height: 1.35; }
+  .printsum .sec { padding: 0 0 2mm !important; gap: 2px !important; }
+  .printsum h3 { font-size: 7.5pt; }
+}
 </style>
 </head>
 <body>
@@ -254,6 +288,7 @@ tr.ex td { color: var(--exclude); }
         <button id="tabMap" role="tab" aria-selected="true">Map</button>
         <button id="tabTable" role="tab" aria-selected="false">Table</button>
       </div>
+      <button class="custbtn" id="exportBtn" type="button" hidden>Export PDF</button>
       <div class="legend" id="legend">
         <span><i class="sw t"></i>Targeted</span>
         <span><i class="sw x"></i>Excluded</span>
@@ -261,10 +296,12 @@ tr.ex td { color: var(--exclude); }
         <span id="custLegend" style="display:contents"></span>
       </div>
     </div>
+    <div class="printhead" id="printHead"></div>
     <div id="mapView" style="flex:1;display:flex;flex-direction:column;position:relative;min-height:0">
       <div id="map" role="region" aria-label="Map of targeted locations"></div>
       <div class="detail" id="detail" hidden></div>
     </div>
+    <div class="printsum" id="printSum"></div>
     <div class="tablewrap" id="tableView" hidden>
       <input id="tableFilter" placeholder="Filter by campaign, location or type">
       <div style="overflow-x:auto"><table><thead><tr><th>Campaign</th><th>Location</th><th>Type</th><th>Targeted / excluded</th><th>Radius</th></tr></thead><tbody id="tbody"></tbody></table></div>
@@ -354,7 +391,7 @@ const DARK_STYLE = [
 ];
 // Light mode: Google's normal map with businesses hidden so targeting stays readable.
 const LIGHT_STYLE = [{ featureType: 'poi.business', stylers: [{ visibility: 'off' }] }];
-const darkMode = () => matchMedia('(prefers-color-scheme: dark)').matches;
+const darkMode = () => !document.documentElement.classList.contains('print-light') && matchMedia('(prefers-color-scheme: dark)').matches;
 let baseRoad = null, baseSat = null, baseControl = null;
 function setBase() {
   if (!MAPS_KEY || !L.gridLayer.googleMutant) {
@@ -380,6 +417,11 @@ if (MAPS_KEY) {
 }
 setBase();
 L.control.scale({ imperial: true, metric: false, position: 'bottomleft' }).addTo(map);
+map.on('dragstart', () => { userMoved = true; });
+map.getContainer().addEventListener('wheel', () => { userMoved = true; }, { passive: true });
+map.getContainer().addEventListener('click', e => { if (e.target.closest('.leaflet-control-zoom')) userMoved = true; });
+// True once someone pans or zooms by hand; exports then keep their view instead of refitting.
+let userMoved = false;
 const layers = { geo: L.layerGroup().addTo(map), radius: L.layerGroup().addTo(map),
   cust: {} };
 // One clustered layer per customer type so each can be shown or hidden.
@@ -529,7 +571,12 @@ function draw() {
     layers.radius.addLayer(L.circleMarker([r.lat, r.lng], { radius: 2.5, weight: 0, fillColor: rc, fillOpacity: 1, interactive: false }));
     if (!r.excluded) bounds.extend(L.latLng(r.lat, r.lng).toBounds(m * 2));
   });
-  if (bounds.isValid()) map.fitBounds(bounds, innerWidth > 760 ? { paddingTopLeft: [30, 30], paddingBottomRight: [370, 30], maxZoom: 12 } : { padding: [20, 20], maxZoom: 12 });
+  const printing = document.documentElement.classList.contains('printing');
+  if (bounds.isValid() && (!printing || !userMoved)) {
+    map.fitBounds(bounds, printing ? { padding: [20, 20], maxZoom: 12, animate: false }
+      : innerWidth > 760 ? { paddingTopLeft: [30, 30], paddingBottomRight: [370, 30], maxZoom: 12 } : { padding: [20, 20], maxZoom: 12 });
+    if (!printing) setTimeout(() => { userMoved = false; }, 400);
+  }
   renderDetail(c);
 }
 
@@ -656,6 +703,7 @@ function renderCustLegend() {
   }));
   CUST_TYPES.forEach(t => { if (custHidden[t.k]) map.removeLayer(layers.cust[t.k]); else if (!map.hasLayer(layers.cust[t.k])) map.addLayer(layers.cust[t.k]); });
   $('custOpen').hidden = !account;
+  $('exportBtn').hidden = !account;
 }
 
 // ---------- filter panel ----------
@@ -835,6 +883,66 @@ const typeSummary = pts => { const c = {}; pts.forEach(p => c[p[2] || 'O'] = (c[
   }).catch(err => custMsg(String(err && err.message || err), true)).finally(() => { b.disabled = false; });
 }));
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('custModal').hidden && !$('custClose').disabled) $('custModal').hidden = true; });
+
+// ---------- export (print to PDF) ----------
+// Builds a one-page landscape printout: title, legend and filters, the map as
+// currently framed, and the targeting summary. The browser's print dialog saves it as PDF.
+function buildPrintout() {
+  const c = account && current(); if (!c) return;
+  const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+  const sw = (cls, style) => `<i class="sw ${cls}" style="${style || ''}"></i>`;
+  const keys = [`<span>${sw('t')}Targeted</span>`, `<span>${sw('x')}Excluded</span>`];
+  if (map.hasLayer(layers.radius) && c.radius.length) keys.push(`<span>${sw('r')}Radius (${c.radius.length})</span>`);
+  const counts = {}; shown.forEach(p => counts[p[2] || 'O'] = (counts[p[2] || 'O'] || 0) + 1);
+  CUST_TYPES.forEach(t => { if (counts[t.k] && !custHidden[t.k]) keys.push(`<span>${sw('cu', `--c:var(${t.color})`)}${t.name} (${counts[t.k].toLocaleString()})</span>`); });
+  const f = [];
+  if (custInfo && custInfo.points.length) {
+    if (F.yMin || F.yMax) f.push(`model years ${F.yMin || 'any'}–${F.yMax || 'any'}`);
+    if (F.makes.size) f.push('makes: ' + [...F.makes].join(', '));
+    if (F.models.size) f.push('models: ' + [...F.models].map(m => m.split('|')[1]).join(', '));
+    if (F.purch.size) f.push('purchase: ' + [...F.purch].join(', '));
+    if (F.sFrom || F.sTo) f.push(`sold ${F.sFrom || 'any'} to ${F.sTo || 'any'}`);
+    if (F.vFrom || F.vTo) f.push(`serviced ${F.vFrom || 'any'} to ${F.vTo || 'any'}`);
+  }
+  $('printHead').innerHTML = `<h1>${esc(shortName(account.name))} · ${esc(c.name)}</h1>
+    <div class="sub">Google Ads ${fmtId(account.id)} · targeting exported ${esc(account.date)} · printed ${today}${f.length ? ' · customer filters: ' + esc(f.join('; ')) : ''}</div>
+    <div class="keys">${keys.join('')}</div>`;
+  $('printSum').innerHTML = $('detail').innerHTML;
+}
+function exportPdf() {
+  if (!account) return;
+  const btn = $('exportBtn'); btn.disabled = true; btn.textContent = 'Preparing…';
+  if (view !== 'map') setView('map');
+  const center = map.getCenter(), zoom = map.getZoom();
+  preExport = { center, zoom, moved: userMoved };
+  document.documentElement.classList.add('print-light', 'printing');
+  map.invalidateSize();
+  if (MAPS_KEY) setBase();
+  draw(); drawCustomers();
+  // Exports frame the targeting, unless someone zoomed or panned to a spot on purpose.
+  if (userMoved) map.setView(center, zoom, { animate: false });
+  buildPrintout();
+  // Wait for the background map to finish loading at the print size, then open the print dialog.
+  const base = (baseSat && map.hasLayer(baseSat)) ? baseSat : baseRoad;
+  let opened = false;
+  const open = () => { if (opened) return; opened = true; setTimeout(() => window.print(), 300); };
+  if (base) base.once('load', open);
+  setTimeout(open, 3000);
+}
+let preExport = null;
+function afterExport() {
+  if (!document.documentElement.classList.contains('print-light')) return;
+  document.documentElement.classList.remove('print-light', 'printing');
+  const btn = $('exportBtn'); btn.disabled = false; btn.textContent = 'Export PDF';
+  if (MAPS_KEY) setBase();
+  map.invalidateSize(); draw(); drawCustomers();
+  if (preExport && preExport.moved) { map.setView(preExport.center, preExport.zoom, { animate: false }); userMoved = true; }
+  preExport = null;
+}
+$('exportBtn').addEventListener('click', exportPdf);
+// Printing straight from the browser menu still gets the header and summary.
+window.addEventListener('beforeprint', () => { buildPrintout(); map.invalidateSize(); });
+window.addEventListener('afterprint', afterExport);
 
 if (token) loadAccounts(); else showGate();
 </script>
