@@ -917,24 +917,42 @@ function exportPdf() {
   preExport = { center, zoom, moved: userMoved };
   document.documentElement.classList.add('print-light', 'printing');
   map.invalidateSize();
-  if (MAPS_KEY) setBase();
+  // Only rebuild the Google map when it has to change from dark to light.
+  if (MAPS_KEY && matchMedia('(prefers-color-scheme: dark)').matches) setBase();
   draw(); drawCustomers();
   // Exports frame the targeting, unless someone zoomed or panned to a spot on purpose.
   if (userMoved) map.setView(center, zoom, { animate: false });
   buildPrintout();
-  // Wait for the background map to finish loading at the print size, then open the print dialog.
-  const base = (baseSat && map.hasLayer(baseSat)) ? baseSat : baseRoad;
-  let opened = false;
-  const open = () => { if (opened) return; opened = true; setTimeout(() => window.print(), 300); };
-  if (base) base.once('load', open);
-  setTimeout(open, 3000);
+  // Wait until the background map has actually drawn its tiles at the print size,
+  // then open the print dialog. Google's map takes a few seconds to start up.
+  btn.textContent = 'Loading map…';
+  waitForBase(12000).then(() => setTimeout(() => window.print(), 400));
 }
 let preExport = null;
+// Resolves when every background tile in view has its image loaded (or after maxMs).
+function waitForBase(maxMs) {
+  const start = Date.now();
+  return new Promise(resolve => {
+    let streak = 0;
+    const check = () => {
+      const pane = map.getPane('tilePane');
+      const tiles = [...pane.querySelectorAll('.leaflet-tile')];
+      const imgs = [...pane.querySelectorAll('img')];
+      const ready = tiles.length > 0 && imgs.length > 0 &&
+        tiles.every(t => !t.dataset.pending || t.dataset.pending === '0') &&
+        imgs.every(i => i.complete && i.naturalWidth > 0);
+      streak = ready ? streak + 1 : 0;
+      if (streak >= 3 || Date.now() - start > maxMs) resolve();
+      else setTimeout(check, 250);
+    };
+    setTimeout(check, 500);
+  });
+}
 function afterExport() {
   if (!document.documentElement.classList.contains('print-light')) return;
   document.documentElement.classList.remove('print-light', 'printing');
   const btn = $('exportBtn'); btn.disabled = false; btn.textContent = 'Export PDF';
-  if (MAPS_KEY) setBase();
+  if (MAPS_KEY && matchMedia('(prefers-color-scheme: dark)').matches) setBase();
   map.invalidateSize(); draw(); drawCustomers();
   if (preExport && preExport.moved) { map.setView(preExport.center, preExport.zoom, { animate: false }); userMoved = true; }
   preExport = null;
