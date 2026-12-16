@@ -78,7 +78,10 @@ h1 { font-size: 19px; margin: 0; font-weight: 700; text-wrap: balance; overflow-
 #map { flex: 1; background: var(--mapbg); }
 .leaflet-container { background: var(--mapbg); font-family: var(--font-ui); }
 .leaflet-tile-pane { filter: var(--tiles); }
-#map.gbase .leaflet-tile-pane { filter: none; } /* Google's own dark style is used instead */
+/* The Google map is always Google's normal light map, so shapes on it use the light colors in both themes. */
+#map.gbase { --target: #0f6f73; --target-fill: #14898e; --exclude: #b3372b; --radius: #6447b8; --panel: #ffffff; --mapbg: #e8ecf0;
+  --cust-n: #c25e00; --cust-u: #1f6fb2; --cust-s: #a23a8c; --cust-o: #6b7684; }
+#map.gbase .leaflet-tile-pane { filter: none; }
 .leaflet-control-layers { background: var(--panel); color: var(--ink); border-color: var(--line) !important; font-family: var(--font-ui); }
 .leaflet-control-layers-expanded { padding: 6px 10px; }
 .leaflet-control-layers label { font-size: 12px; }
@@ -188,9 +191,9 @@ tr.ex td { color: var(--exclude); }
   .printhead .sub { font-size: 9pt; color: var(--muted); }
   .printhead .keys { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 9pt; margin-top: 2px; }
   .printhead .keys span { display: inline-flex; align-items: center; gap: 5px; }
-  .printsum { display: block; columns: 4; column-gap: 6mm; font-size: 8pt; margin-top: 3mm; }
+  .printsum { display: grid !important; grid-template-columns: 1.4fr 1fr 1fr; gap: 0 6mm; align-items: start; font-size: 8pt; margin-top: 3mm; }
   .printsum > header, .printsum .sec:last-child, .printsum .sec .note { display: none; }
-  .printsum .sec, .printsum .flag, .printsum header { break-inside: avoid; padding: 0 0 3mm; border: 0; background: none; color: var(--ink); }
+  .printsum .sec, .printsum .flag, .printsum header { padding: 0 0 3mm; border: 0; background: none; color: var(--ink); }
   .printsum header .chips { display: none; }
   .printsum .names { font-size: 8pt; line-height: 1.35; }
   .printsum .sec { padding: 0 0 2mm !important; gap: 2px !important; }
@@ -323,7 +326,8 @@ const CHANNEL = { SEARCH: 'Search', PERFORMANCE_MAX: 'Performance Max', SHOPPING
 const SHAPE_TYPES = { 'City': 1, 'County': 1, 'Postal Code': 1, 'State': 1 };
 const ORDER = ['Country', 'State', 'DMA Region', 'County', 'City', 'Municipality', 'Neighborhood', 'University', 'Airport', 'Postal Code'];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+// Map colors come from the map element, which keeps the light palette whenever the Google map is showing.
+const css = n => getComputedStyle(document.getElementById('map')).getPropertyValue(n).trim();
 const $ = id => document.getElementById(id);
 
 let accounts = [], account = null, campaigns = [], shapes = {}, selected = null, view = 'map';
@@ -372,29 +376,12 @@ $('signOut').addEventListener('click', () => showGate('Signed out.'));
 const busy = msg => { $('status').hidden = !msg; if (msg) $('statusText').textContent = msg; };
 
 // ---------- map ----------
-// Whole zoom levels keep Google's map tiles at full size: sharper, faster to load and to export.
-const map = L.map('map', { zoomSnap: 1 }).setView([39.5, -96], 4);
+const map = L.map('map', { zoomSnap: 0.25 }).setView([39.5, -96], 4);
 map.attributionControl.addAttribution('Boundaries: US Census TIGER');
 // Base map: Google Maps when config.js has a Maps key, otherwise OpenStreetMap.
 const MAPS_KEY = window.TGV_MAPS_KEY || '';
-const DARK_STYLE = [
-  { elementType: 'geometry', stylers: [{ color: '#1d2430' }] },
-  { elementType: 'labels.text.fill', stylers: [{ color: '#9aa6b3' }] },
-  { elementType: 'labels.text.stroke', stylers: [{ color: '#11161c' }] },
-  { featureType: 'administrative', elementType: 'geometry.stroke', stylers: [{ color: '#4a5664' }] },
-  { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#d0d7df' }] },
-  { featureType: 'poi', stylers: [{ visibility: 'off' }] },
-  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#2c3644' }] },
-  { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#212a34' }] },
-  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#3d4a5c' }] },
-  { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#8592a0' }] },
-  { featureType: 'transit', stylers: [{ visibility: 'off' }] },
-  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0e1822' }] },
-  { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#4e6d8c' }] }
-];
-// Light mode: Google's normal map with businesses hidden so targeting stays readable.
+// Google's normal map with businesses hidden so targeting stays readable.
 const LIGHT_STYLE = [{ featureType: 'poi.business', stylers: [{ visibility: 'off' }] }];
-const darkMode = () => !document.documentElement.classList.contains('print-light') && matchMedia('(prefers-color-scheme: dark)').matches;
 let baseRoad = null, baseSat = null, baseControl = null;
 function setBase() {
   if (!MAPS_KEY || !L.gridLayer.googleMutant) {
@@ -405,7 +392,7 @@ function setBase() {
   const onSat = baseSat && map.hasLayer(baseSat);
   if (baseRoad) map.removeLayer(baseRoad);
   if (baseControl) map.removeControl(baseControl);
-  baseRoad = L.gridLayer.googleMutant({ type: 'roadmap', maxZoom: 20, styles: darkMode() ? DARK_STYLE : LIGHT_STYLE });
+  baseRoad = L.gridLayer.googleMutant({ type: 'roadmap', maxZoom: 20, styles: LIGHT_STYLE });
   baseSat = baseSat || L.gridLayer.googleMutant({ type: 'hybrid', maxZoom: 20 });
   (onSat ? baseSat : baseRoad).addTo(map);
   baseControl = L.control.layers({ 'Map': baseRoad, 'Satellite': baseSat }, null, { collapsed: false, position: 'topleft' }).addTo(map);
@@ -643,7 +630,7 @@ function setView(v) {
 $('tabMap').addEventListener('click', () => setView('map'));
 $('tabTable').addEventListener('click', () => setView('table'));
 $('showRad').addEventListener('change', e => e.target.checked ? map.addLayer(layers.radius) : map.removeLayer(layers.radius));
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (MAPS_KEY) setBase(); draw(); drawCustomers(); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { draw(); drawCustomers(); });
 
 function showError(err) {
   $('groups').innerHTML = `<div class="empty">Something went wrong: ${esc(err && err.message || err)}</div>`;
@@ -920,8 +907,6 @@ function exportPdf() {
   preExport = { center, zoom, moved: userMoved };
   document.documentElement.classList.add('print-light', 'printing');
   map.invalidateSize();
-  // Only rebuild the Google map when it has to change from dark to light.
-  if (MAPS_KEY && matchMedia('(prefers-color-scheme: dark)').matches) setBase();
   draw(); drawCustomers();
   // Exports frame the targeting, unless someone zoomed or panned to a spot on purpose.
   if (userMoved) map.setView(center, zoom, { animate: false });
@@ -961,7 +946,6 @@ function afterExport() {
   if (!document.documentElement.classList.contains('print-light')) return;
   document.documentElement.classList.remove('print-light', 'printing');
   const btn = $('exportBtn'); btn.disabled = false; btn.textContent = 'Export PDF';
-  if (MAPS_KEY && matchMedia('(prefers-color-scheme: dark)').matches) setBase();
   map.invalidateSize(); draw(); drawCustomers();
   if (preExport && preExport.moved) { map.setView(preExport.center, preExport.zoom, { animate: false }); userMoved = true; }
   preExport = null;
