@@ -1,794 +1,509 @@
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Target GEO Viewer</title>
-<meta name="robots" content="noindex">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
-<style>
-/* Layout: operator tool — account picker + campaign rail on the left, map or table on the right; stacks on phones */
-:root {
-  --bg: #f3f5f7; --panel: #ffffff; --ink: #17202b; --muted: #5b6776; --line: #d9dfe6;
-  --mapbg: #e8ecf0; --target: #0f6f73; --target-fill: #14898e; --exclude: #b3372b; --radius: #6447b8;
-  --warn-bg: #fff3df; --warn-ink: #8a4b00; --chip: #eef2f5; --sel: #e3f1f1; --tiles: none; --cust: #c25e00; --cust-n: #c25e00; --cust-u: #1f6fb2; --cust-s: #a23a8c; --cust-o: #6b7684;
-  --font-ui: "Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-data: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+/**
+ * Target GEO Viewer — Apps Script web app (server side)
+ * -----------------------------------------------------------
+ * Serves the map page and answers its three requests:
+ *   getAccounts()        account list for the picker
+ *   getAccount(id)       one account's targeting rows from the Sheet
+ *   getShapes(targets)   boundary shapes for cities, counties, ZIPs, states
+ *
+ * Shapes come from the US Census TIGERweb service the first time a
+ * location is viewed, then are saved to one Drive file per state, so
+ * later views load from Drive.
+ *
+ * Deploy as web@strongthinking.com: Deploy > New deployment > Web app,
+ * Execute as "Me", access "Anyone". The shared password (setPassword)
+ * protects the data: every data request needs a valid sign-in token.
+ */
+
+var APP = {
+  // ID of the Sheet the Google Ads export script writes (from its URL).
+  SPREADSHEET_ID: 'PASTE_SHEET_ID_HERE',
+  // Drive folder for cached shapes. Blank = create "Target GEO Viewer shapes" on first use.
+  SHAPE_FOLDER_ID: '',
+  TIGER: 'https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_Current/MapServer/',
+  // Shape simplification in degrees (~60 m). Smaller = more detail, bigger files.
+  SIMPLIFY: 0.0006,
+  // Saved shapes are downloaded again after this many days, so yearly Census
+  // boundary updates (annexations, new places) show up on their own.
+  SHAPE_MAX_AGE_DAYS: 180
+};
+
+var LAYERS = { place: 28, cdp: 30, county: 82, zcta: 2, state: 80 };
+
+// ---------------- shared password ----------------
+// Set the password once by running setPassword() from the editor (edit the
+// value there first), or add a Script property named APP_PASSWORD in
+// Project Settings. Changing it signs everyone out.
+var SESSION_DAYS = 7;          // how long a sign-in lasts on a device
+var MAX_FAILURES = 10;         // wrong passwords allowed per 15 minutes (all users)
+
+/** Run once from the editor after typing the password below. Then clear it from the code. */
+function setPassword() {
+  var pw = 'CHANGE_ME';
+  if (pw === 'CHANGE_ME' || pw.length < 8) throw new Error('Type a password of at least 8 characters into setPassword() first.');
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('APP_PASSWORD', pw);
+  props.setProperty('TOKEN_SECRET', Utilities.getUuid() + Utilities.getUuid());
+  Logger.log('Password saved. Everyone signed in before now will need to sign in again.');
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #11161c; --panel: #171e26; --ink: #e6ebf0; --muted: #98a4b2; --line: #2a3440;
-    --mapbg: #0d1217; --target: #5fc4c6; --target-fill: #3aa8ab; --exclude: #ef7a6c; --radius: #b39ef2;
-    --warn-bg: #3a2a12; --warn-ink: #f3c07a; --chip: #212a34; --sel: #183436; --cust: #f0a04b; --cust-n: #f0a04b; --cust-u: #6cb4f0; --cust-s: #e38bd0; --cust-o: #9aa6b3;
-    --tiles: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9); color-scheme: dark;
+
+function login(password) {
+  var cache = CacheService.getScriptCache();
+  var fails = Number(cache.get('login_fails') || 0);
+  if (fails >= MAX_FAILURES) throw new Error('Too many wrong passwords. Try again in 15 minutes.');
+  var saved = PropertiesService.getScriptProperties().getProperty('APP_PASSWORD');
+  if (!saved) throw new Error('No password has been set for this app yet.');
+  Utilities.sleep(400); // slows down guessing
+  if (!safeEqual_(String(password || ''), saved)) {
+    cache.put('login_fails', String(fails + 1), 900);
+    throw new Error('That password is incorrect.');
+  }
+  var expires = Date.now() + SESSION_DAYS * 86400000;
+  return expires + '.' + sign_(String(expires));
+}
+
+function checkToken_(token) {
+  var parts = String(token || '').split('.');
+  var expires = Number(parts[0]);
+  if (parts.length !== 2 || !expires || expires < Date.now() || !safeEqual_(parts[1], sign_(String(expires)))) {
+    throw new Error('AUTH: Please sign in again.');
   }
 }
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--ink); font-family: var(--font-ui); font-size: 14px; }
-.app { display: grid; grid-template-columns: clamp(320px, 27vw, 440px) 1fr; grid-template-rows: 100%; height: 100%; overflow: hidden; }
-.rail { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; display: flex; flex-direction: column; min-width: 0; }
-.rail header { padding: 16px 18px 14px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
-.eyebrow { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-h1 { font-size: 19px; margin: 0; font-weight: 700; text-wrap: balance; overflow-wrap: anywhere; }
-.fullname { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.4; }
-.meta { font-family: var(--font-data); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-#acctInput { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--ink); }
-#acctInput:focus-visible { outline: 2px solid var(--target); outline-offset: 0; }
-.group { border-bottom: 1px solid var(--line); }
-.group h2 { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0; padding: 14px 18px 6px; font-weight: 600; }
-.camp { all: unset; box-sizing: border-box; cursor: pointer; display: grid; gap: 6px; width: 100%; padding: 10px 18px; border-left: 3px solid transparent; }
-.camp:hover { background: var(--chip); }
-.camp:focus-visible { outline: 2px solid var(--target); outline-offset: -2px; }
-.camp[aria-pressed="true"] { background: var(--sel); border-left-color: var(--target); }
-.camp .nm { font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
-.camp .sub { font-size: 12px; color: var(--muted); }
-.chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-family: var(--font-data); font-size: 11px; background: var(--chip); border-radius: 3px; padding: 2px 6px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.chip.warn { background: var(--warn-bg); color: var(--warn-ink); font-weight: 500; }
-.main { position: relative; min-width: 0; display: flex; flex-direction: column; }
-.topbar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
-.topbar .title { font-weight: 700; font-size: 15px; min-width: 0; overflow-wrap: anywhere; }
-.tabs { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
-.tabs button { all: unset; cursor: pointer; padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); }
-.tabs button[aria-selected="true"] { background: var(--sel); color: var(--ink); }
-.tabs button:focus-visible { outline: 2px solid var(--target); outline-offset: -2px; }
-.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-left: auto; }
-.legend span, .legend label { display: inline-flex; align-items: center; gap: 6px; }
-.legend label { cursor: pointer; }
-.legend input { margin: 0; accent-color: var(--radius); }
-.sw { width: 14px; height: 10px; border-radius: 2px; display: inline-block; }
-.sw.t { background: var(--target-fill); opacity: .55; border: 1.5px solid var(--target); }
-.sw.x { border: 1.5px dashed var(--exclude); }
-.sw.r { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--radius); }
-#map { flex: 1; background: var(--mapbg); }
-.leaflet-container { background: var(--mapbg); font-family: var(--font-ui); }
-.leaflet-tile-pane { filter: var(--tiles); }
-.leaflet-tooltip { font-family: var(--font-ui); background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
-.leaflet-bar a { background: var(--panel); color: var(--ink); border-bottom-color: var(--line); }
-.leaflet-control-attribution { font-size: 10px; }
-.detail { position: absolute; right: 12px; bottom: 12px; width: min(340px, calc(100% - 24px)); max-height: calc(100% - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.12); z-index: 500; }
-.detail header { padding: 12px 14px 8px; display: grid; gap: 4px; border-bottom: 1px solid var(--line); }
-.detail .sec { padding: 10px 14px; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
-.detail .sec:last-child { border-bottom: 0; }
-.detail h3 { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0; font-weight: 600; display: flex; justify-content: space-between; }
-.detail h3 b { font-family: var(--font-data); font-weight: 500; }
-.names { font-size: 12.5px; line-height: 1.55; }
-.names .off { color: var(--muted); }
-.flag { background: var(--warn-bg); color: var(--warn-ink); padding: 10px 14px; font-size: 12.5px; line-height: 1.45; display: grid; gap: 2px; }
-.flag strong { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
-.note { font-size: 12px; color: var(--muted); line-height: 1.45; }
-.tablewrap { flex: 1; overflow: auto; padding: 14px 18px; display: grid; gap: 10px; align-content: start; }
-#tableFilter { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--ink); max-width: 360px; width: 100%; }
-table { border-collapse: collapse; width: 100%; font-size: 13px; background: var(--panel); }
-th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-th { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); position: sticky; top: 0; background: var(--panel); }
-td.num { font-family: var(--font-data); font-variant-numeric: tabular-nums; }
-tr.ex td { color: var(--exclude); }
-.status { position: absolute; inset: 0; display: grid; place-items: center; z-index: 600; pointer-events: none; }
-.status span { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; font-size: 13px; color: var(--muted); box-shadow: 0 4px 16px rgba(0,0,0,.1); }
-.empty { padding: 18px; color: var(--muted); line-height: 1.5; }
-.gate { position: fixed; inset: 0; z-index: 2000; background: var(--bg); display: grid; place-items: center; padding: 16px; }
-.gate form { width: min(360px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 24px; display: grid; gap: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.08); }
-.gate h1 { font-size: 20px; }
-.gate p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
-.gate input { font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--ink); }
-.gate input:focus-visible, .gate button:focus-visible { outline: 2px solid var(--target); outline-offset: 1px; }
-.gate button { font: inherit; font-weight: 600; padding: 9px 12px; border: 0; border-radius: 4px; background: var(--target); color: var(--panel); cursor: pointer; }
-.gate button:disabled { opacity: .6; cursor: default; }
-.gate .err { color: var(--exclude); font-size: 13px; min-height: 1.2em; }
-.sw.cu { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
-.custbtn { all: unset; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--target); border: 1px solid var(--line); border-radius: 4px; padding: 5px 10px; justify-self: start; }
-.custbtn:hover { background: var(--chip); }
-.custbtn:focus-visible { outline: 2px solid var(--target); }
-.custc { display: grid; place-items: center; border-radius: 50%; background: color-mix(in srgb, var(--c) 88%, transparent); color: var(--panel);
-  font: 600 11px var(--font-data); box-shadow: 0 0 0 4px color-mix(in srgb, var(--c) 25%, transparent); }
-.modal { position: fixed; inset: 0; z-index: 1500; background: rgba(10,15,20,.45); display: grid; place-items: center; padding: 16px; }
-.modal .box { width: min(520px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; display: grid; gap: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-.modal h2 { margin: 0; font-size: 17px; }
-.modal p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
-.modal .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.filters { border-bottom: 1px solid var(--line); }
-.filters summary { cursor: pointer; padding: 12px 18px; font-weight: 600; display: flex; gap: 8px; align-items: center; list-style: none; }
-.filters summary::-webkit-details-marker { display: none; }
-.filters summary::before { content: ""; width: 7px; height: 7px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(-45deg); transition: transform .15s; margin-right: 2px; }
-.filters[open] summary::before { transform: rotate(45deg); }
-.filters summary:hover { background: var(--chip); }
-.filters summary .hint { font-weight: 400; font-size: 12px; color: var(--muted); }
-.detail .eyebrow { overflow-wrap: anywhere; }
-.filters summary:focus-visible { outline: 2px solid var(--target); outline-offset: -2px; }
-.fgrid { display: grid; gap: 14px; padding: 2px 18px 16px; }
-.fl { display: grid; gap: 6px; }
-.pair { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
-.pair select, .pair input, #fModelSearch { font: inherit; font-size: 13px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
-.checks { display: grid; gap: 2px; max-height: 150px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; font-size: 13px; }
-.checks.inline { display: flex; flex-wrap: wrap; gap: 4px 14px; max-height: none; border: 0; padding: 0; }
-.checks label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
-.checks input { margin: 0; accent-color: var(--target); }
-.checks .n { margin-left: auto; font-family: var(--font-data); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.checks .none { color: var(--muted); font-size: 12px; }
-.modal label { display: grid; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
-.modal select, .modal input[type=text], .modal input[type=file] { font: inherit; font-weight: 400; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--ink); min-width: 0; }
-.modal .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-.modal .actions button { font: inherit; font-weight: 600; padding: 8px 14px; border-radius: 4px; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
-.modal .actions button.primary { background: var(--target); border-color: var(--target); color: var(--panel); }
-.modal .actions button.danger { color: var(--exclude); }
-.modal .actions #custClose { margin-left: auto; }
-.modal .saved div + div { margin-top: 4px; }
-.modal .actions button:disabled { opacity: .55; cursor: default; }
-.modal .saved { background: var(--chip); border-radius: 4px; padding: 10px 12px; font-size: 13px; }
-.bar { height: 6px; background: var(--chip); border-radius: 3px; overflow: hidden; }
-.bar i { display: block; height: 100%; width: 0; background: var(--target); transition: width .2s; }
-.modal .msg { font-size: 13px; min-height: 1.2em; }
-.modal .msg.err { color: var(--exclude); }
-@media (max-width: 520px) { .modal .row { grid-template-columns: 1fr; } }
-.signout { all: unset; cursor: pointer; font-size: 12px; color: var(--muted); text-decoration: underline; justify-self: start; }
-.signout:focus-visible { outline: 2px solid var(--target); }
-@media (max-width: 760px) {
-  .app { grid-template-columns: 1fr; grid-template-rows: auto auto; height: auto; overflow: visible; }
-  .rail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 50vh; }
-  .main { min-height: 75vh; }
-  #map { min-height: 60vh; }
-  .detail { position: static; width: auto; max-height: none; border-radius: 0; box-shadow: none; border-width: 1px 0 0; }
-  .legend { margin-left: 0; }
+
+// Signature changes whenever the password or secret changes, which signs everyone out.
+function sign_(text) {
+  var props = PropertiesService.getScriptProperties();
+  var key = (props.getProperty('TOKEN_SECRET') || '') + '|' + (props.getProperty('APP_PASSWORD') || '');
+  if (key === '|') throw new Error('No password has been set for this app yet.');
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(text, key)).replace(/=+$/, '');
 }
-</style>
-</head>
-<body>
-<div class="gate" id="gate" hidden>
-  <form id="loginForm" autocomplete="on">
-    <span class="eyebrow">Strong Automotive</span>
-    <h1>Target GEO Viewer</h1>
-    <p>Enter the team password to view campaign location targeting.</p>
-    <label for="pw" class="eyebrow" style="letter-spacing:.04em">Password</label>
-    <input type="password" id="pw" autocomplete="current-password" required>
-    <div class="err" id="loginErr" role="alert"></div>
-    <button type="submit" id="loginBtn">Sign in</button>
-  </form>
-</div>
-<div class="modal" id="custModal" hidden role="dialog" aria-modal="true" aria-labelledby="custTitle">
-  <div class="box">
-    <h2 id="custTitle">Sales and service customers</h2>
-    <p>Upload a sales or service export (CSV) to show where this store's customers live. The file is read in your browser. Only the address columns are sent, once, to the US Census geocoder to get coordinates. Names, addresses and deal numbers are never saved. Each point keeps only its location (rounded to about 100 meters), the vehicle, purchase type and dates.</p>
-    <div class="saved" id="custSaved" hidden></div>
-    <label>CSV file<input type="file" id="custFile" accept=".csv,text/csv"></label>
-    <div id="custMap" hidden style="display:grid;gap:10px">
-      <span class="eyebrow">Address</span>
-      <div class="row">
-        <label>Street address<select id="colStreet"></select></label>
-        <label>City<select id="colCity"></select></label>
-        <label>State<select id="colState"></select></label>
-        <label>ZIP<select id="colZip"></select></label>
-      </div>
-      <span class="eyebrow">Sale or service</span>
-      <div class="row">
-        <label>Category (New / Used / N/A)<select id="colCat"></select></label>
-        <label>Source (1-sold / 2-svc)<select id="colSrc"></select></label>
-      </div>
-      <span class="eyebrow">Vehicle and dates (for filters)</span>
-      <div class="row">
-        <label>Year<select id="colYear"></select></label>
-        <label>Make<select id="colMake"></select></label>
-        <label>Model<select id="colModel"></select></label>
-        <label>Purchase type<select id="colPurch"></select></label>
-        <label>Sale date<select id="colSaleDate"></select></label>
-        <label>Last service date<select id="colSvcDate"></select></label>
-      </div>
-      <label>Label for this upload<input type="text" id="custLabel" placeholder="e.g. 2026 sales" maxlength="80"></label>
-    </div>
-    <div class="bar" id="custBar" hidden><i id="custBarFill"></i></div>
-    <div class="msg" id="custMsg" role="status"></div>
-    <div class="actions">
-      <button type="button" class="danger" id="clrSales" data-group="sales" hidden>Remove sales</button>
-      <button type="button" class="danger" id="clrService" data-group="service" hidden>Remove service</button>
-      <button type="button" class="danger" id="clrAll" data-group="all" hidden>Remove all</button>
-      <button type="button" id="custClose">Close</button>
-      <button type="button" class="primary" id="custGo" disabled>Map customers</button>
-    </div>
-  </div>
-</div>
-<div class="app">
-  <aside class="rail" aria-label="Account and campaigns">
-    <header>
-      <span class="eyebrow">Target GEO Viewer</span>
-      <label for="acctInput" class="eyebrow" style="letter-spacing:.04em">Account</label>
-      <input id="acctInput" list="acctList" placeholder="Loading accounts…" autocomplete="off">
-      <datalist id="acctList"></datalist>
-      <h1 id="acctName">Pick an account</h1>
-      <span class="fullname" id="acctFull" hidden></span>
-      <span class="meta" id="acctMeta"></span>
-      <button class="custbtn" id="custOpen" type="button" hidden>Sales and service customers</button>
-      <button class="signout" id="signOut" type="button">Sign out</button>
-    </header>
-    <details class="filters" id="custFilters" hidden>
-      <summary><span>Customer filters</span><span class="hint">year, make, model, dates</span><span class="chip" id="fltBadge" hidden></span></summary>
-      <div class="fgrid">
-        <div class="fl"><span class="eyebrow">Model year</span>
-          <div class="pair"><select id="fYearMin" aria-label="Earliest model year"></select><span>to</span><select id="fYearMax" aria-label="Latest model year"></select></div></div>
-        <div class="fl"><span class="eyebrow">Make</span><div class="checks" id="fMake"></div></div>
-        <div class="fl"><span class="eyebrow">Model</span><input type="search" id="fModelSearch" placeholder="Search models" aria-label="Search models"><div class="checks" id="fModel"></div></div>
-        <div class="fl"><span class="eyebrow">Purchase type</span><div class="checks inline" id="fPurch"></div><span class="note">Only affects points that have a purchase type.</span></div>
-        <div class="fl"><span class="eyebrow">Sale date</span>
-          <div class="pair"><input type="date" id="fSaleFrom" aria-label="Sale date from"><span>to</span><input type="date" id="fSaleTo" aria-label="Sale date to"></div>
-          <span class="note">Only affects points that have a sale date.</span></div>
-        <div class="fl"><span class="eyebrow">Last service date</span>
-          <div class="pair"><input type="date" id="fSvcFrom" aria-label="Service date from"><span>to</span><input type="date" id="fSvcTo" aria-label="Service date to"></div>
-          <span class="note">Only affects points that have a service date.</span></div>
-        <div class="fl"><span class="note" id="fltCount"></span><button type="button" class="signout" id="fltClear">Clear filters</button></div>
-      </div>
-    </details>
-    <div id="groups"><div class="empty">Type a store name or Google Ads ID above to see its active campaigns.</div></div>
-  </aside>
-  <section class="main">
-    <div class="topbar">
-      <div class="title" id="viewTitle">No account selected</div>
-      <div class="tabs" role="tablist">
-        <button id="tabMap" role="tab" aria-selected="true">Map</button>
-        <button id="tabTable" role="tab" aria-selected="false">Table</button>
-      </div>
-      <div class="legend" id="legend">
-        <span><i class="sw t"></i>Targeted</span>
-        <span><i class="sw x"></i>Excluded</span>
-        <label for="showRad"><input type="checkbox" id="showRad" checked><i class="sw r"></i>Radius</label>
-        <span id="custLegend" style="display:contents"></span>
-      </div>
-    </div>
-    <div id="mapView" style="flex:1;display:flex;flex-direction:column;position:relative;min-height:0">
-      <div id="map" role="region" aria-label="Map of targeted locations"></div>
-      <div class="detail" id="detail" hidden></div>
-    </div>
-    <div class="tablewrap" id="tableView" hidden>
-      <input id="tableFilter" placeholder="Filter by campaign, location or type">
-      <div style="overflow-x:auto"><table><thead><tr><th>Campaign</th><th>Location</th><th>Type</th><th>Targeted / excluded</th><th>Radius</th></tr></thead><tbody id="tbody"></tbody></table></div>
-    </div>
-    <div class="status" id="status" hidden><span id="statusText">Loading…</span></div>
-  </section>
-</div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
-<script src="config.js"></script>
-<script>
-const CHANNEL = { SEARCH: 'Search', PERFORMANCE_MAX: 'Performance Max', SHOPPING: 'Shopping', DISPLAY: 'Display',
-  VIDEO: 'Video', DEMAND_GEN: 'Demand Gen', DISCOVERY: 'Demand Gen', LOCAL: 'Local', SMART: 'Smart', HOTEL: 'Hotel' };
-const SHAPE_TYPES = { 'City': 1, 'County': 1, 'Postal Code': 1, 'State': 1 };
-const ORDER = ['Country', 'State', 'DMA Region', 'County', 'City', 'Municipality', 'Neighborhood', 'University', 'Airport', 'Postal Code'];
-const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const $ = id => document.getElementById(id);
+function safeEqual_(a, b) {
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
-let accounts = [], account = null, campaigns = [], shapes = {}, selected = null, view = 'map';
-
-// ---------- server calls ----------
-// ---------- sign-in ----------
-let token = '';
-try { token = localStorage.getItem('tgv-token') || ''; } catch (e) {}
-const saveToken = t => { token = t; try { t ? localStorage.setItem('tgv-token', t) : localStorage.removeItem('tgv-token'); } catch (e) {} };
-// API_URL: the Apps Script web app's /exec link. Requests go out without
-// Google cookies, so being signed into several Google accounts doesn't matter.
-// Set once in config.js next to this file, so updating this page never wipes it.
-const API_URL = window.TGV_API_URL || 'https://script.google.com/macros/s/AKfycbwTSufzgThlY9L7tHXVO_KD5LLCWNxp8BcGNB3d3rvZ_HIIIjvclb2wVmzlso4SQFi1/exec';
-const ARGS = { login: ['password'], getAccounts: [], getAccount: ['customerId'], getShapes: ['targets'],
-  geocode: ['rows'], getCustomers: ['customerId'], saveCustomers: ['customerId', 'label', 'points'], clearCustomers: ['customerId', 'group'] };
-const rawCall = (fn, ...args) => {
-  const body = { action: fn };
-  if (fn === 'login') body.password = args[0];
-  else { body.token = args[0]; ARGS[fn].forEach((k, i) => body[k] = args[i + 1]); }
-  return fetch(API_URL, { method: 'POST', credentials: 'omit', redirect: 'follow',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) })
-    .then(r => { if (!r.ok) throw new Error('The data service answered ' + r.status + '.'); return r.json(); })
-    .then(j => { if (!j.ok) throw new Error(j.error); return j.result; });
+var STATE_FIPS = {
+  'Alabama': '01', 'Alaska': '02', 'Arizona': '04', 'Arkansas': '05', 'California': '06', 'Colorado': '08',
+  'Connecticut': '09', 'Delaware': '10', 'District of Columbia': '11', 'Florida': '12', 'Georgia': '13',
+  'Hawaii': '15', 'Idaho': '16', 'Illinois': '17', 'Indiana': '18', 'Iowa': '19', 'Kansas': '20',
+  'Kentucky': '21', 'Louisiana': '22', 'Maine': '23', 'Maryland': '24', 'Massachusetts': '25',
+  'Michigan': '26', 'Minnesota': '27', 'Mississippi': '28', 'Missouri': '29', 'Montana': '30',
+  'Nebraska': '31', 'Nevada': '32', 'New Hampshire': '33', 'New Jersey': '34', 'New Mexico': '35',
+  'New York': '36', 'North Carolina': '37', 'North Dakota': '38', 'Ohio': '39', 'Oklahoma': '40',
+  'Oregon': '41', 'Pennsylvania': '42', 'Rhode Island': '44', 'South Carolina': '45', 'South Dakota': '46',
+  'Tennessee': '47', 'Texas': '48', 'Utah': '49', 'Vermont': '50', 'Virginia': '51', 'Washington': '53',
+  'West Virginia': '54', 'Wisconsin': '55', 'Wyoming': '56', 'Puerto Rico': '72'
 };
-// Every data request carries the token; an expired or missing one brings back the sign-in screen.
-const call = (fn, ...args) => rawCall(fn, token, ...args).catch(err => {
-  if (/AUTH:/.test(err && err.message || err)) { showGate(); return new Promise(() => {}); }
-  throw err;
-});
-function showGate(msg) {
-  saveToken(''); busy('');
-  $('gate').hidden = false; $('loginErr').textContent = msg || '';
-  $('pw').value = ''; setTimeout(() => $('pw').focus(), 0);
-}
-$('loginForm').addEventListener('submit', e => {
-  e.preventDefault();
-  $('loginBtn').disabled = true; $('loginErr').textContent = '';
-  rawCall('login', $('pw').value).then(t => {
-    saveToken(t); $('gate').hidden = true; $('pw').value = '';
-    loadAccounts();
-  }).catch(err => {
-    $('loginErr').textContent = String(err && err.message || err).replace(/^Error:\s*/, '');
-  }).finally(() => { $('loginBtn').disabled = false; });
-});
-$('signOut').addEventListener('click', () => showGate('Signed out.'));
-const busy = msg => { $('status').hidden = !msg; if (msg) $('statusText').textContent = msg; };
 
-// ---------- map ----------
-const map = L.map('map', { zoomSnap: 0.25 }).setView([39.5, -96], 4);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · boundaries: US Census TIGER' }).addTo(map);
-L.control.scale({ imperial: true, metric: false, position: 'bottomleft' }).addTo(map);
-const layers = { geo: L.layerGroup().addTo(map), radius: L.layerGroup().addTo(map),
-  cust: {} };
-// One clustered layer per customer type so each can be shown or hidden.
-const CUST_TYPES = [
-  { k: 'N', name: 'New sales', color: '--cust-n' }, { k: 'U', name: 'Used sales', color: '--cust-u' },
-  { k: 'S', name: 'Service', color: '--cust-s' }, { k: 'O', name: 'Other', color: '--cust-o' }];
-CUST_TYPES.forEach(t => {
-  layers.cust[t.k] = L.markerClusterGroup({ chunkedLoading: true, showCoverageOnHover: false, maxClusterRadius: 45, spiderfyOnMaxZoom: false, disableClusteringAtZoom: 15,
-    iconCreateFunction: cl => { const n = cl.getChildCount(), s = n < 10 ? 26 : n < 100 ? 32 : n < 1000 ? 38 : 46;
-      return L.divIcon({ html: `<div class="custc" style="--c:var(${t.color});width:${s}px;height:${s}px" title="${t.name}">${n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n}</div>`, className: '', iconSize: [s, s] }); } }).addTo(map);
-});
-const custHidden = {};
-const clearCust = () => CUST_TYPES.forEach(t => layers.cust[t.k].clearLayers());
+// ---------------- page ----------------
 
-// ---------- accounts ----------
-function loadAccounts() {
-  call('getAccounts').then(list => {
-    accounts = list.sort((a, b) => a.name.localeCompare(b.name));
-    $('acctList').innerHTML = accounts.map(a => `<option value="${esc(a.name)} · ${fmtId(a.id)}"></option>`).join('');
-    $('acctInput').placeholder = `Search ${accounts.length} accounts`;
-    let start = (new URLSearchParams(location.search).get('account') || '').replace(/\D/g, '');
-    if (!start) { try { start = localStorage.getItem('tgv-account') || ''; } catch (e) {} }
-    if (start && accounts.some(a => a.id === start)) openAccount(start);
-  }).catch(err => { $('acctInput').placeholder = 'Could not load accounts'; showError(err); });
-}
-const shortName = n => (String(n).match(/^\[([^\]]+)\]/) || [])[1] || n;
-const fmtId = id => String(id).replace(/^(\d{3})(\d{3})(\d{4})$/, '$1-$2-$3');
-$('acctInput').addEventListener('change', e => {
-  const v = e.target.value.trim(), digits = v.replace(/\D/g, '');
-  const hit = accounts.find(a => v === `${a.name} · ${fmtId(a.id)}` || (digits.length === 10 && a.id === digits))
-    || accounts.find(a => a.name.toLowerCase() === v.toLowerCase());
-  if (hit && !(account && account.id === hit.id)) openAccount(hit.id);
-});
-
-function openAccount(id) {
-  clearCust(); custInfo = null;
-  busy('Loading targeting…');
-  call('getAccount', id).then(data => {
-    account = data;
-    loadCustomers(id);
-    try { localStorage.setItem('tgv-account', id); } catch (e) {}
-    $('acctInput').value = `${data.name} · ${fmtId(data.id)}`;
-    // Long MCC names like "[CHO - Chevrolet Center]_114703_..." show the bracketed store name as the heading.
-    const short = shortName(data.name) !== data.name ? shortName(data.name) : '';
-    $('acctName').textContent = short || data.name;
-    $('acctFull').textContent = data.name; $('acctFull').hidden = !short;
-    buildCampaigns(data.rows);
-    $('acctMeta').textContent = `${fmtId(data.id)} · ${campaigns.length} active campaigns · exported ${data.date}`;
-    renderRail();
-    select('all');
-    const need = {}; data.rows.forEach(r => { if (r.kind === 'LOCATION' && SHAPE_TYPES[r.targetType]) need[r.geoId] = r; });
-    const list = Object.values(need).map(r => ({ geoId: r.geoId, geoName: r.geoName, canonical: r.canonical, targetType: r.targetType, country: r.country }));
-    if (!list.length) { busy(''); return; }
-    busy(`Loading ${list.length} boundaries…`);
-    return call('getShapes', list).then(s => { shapes = s; busy(''); draw(); });
-  }).catch(err => { busy(''); showError(err); });
+function doGet(e) {
+  var t = HtmlService.createTemplateFromFile('Index');
+  t.initialAccount = (e && e.parameter && e.parameter.account) ? String(e.parameter.account).replace(/\D/g, '') : '';
+  return t.evaluate()
+    .setTitle('Target GEO Viewer')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
-function buildCampaigns(rows) {
-  const by = {};
-  rows.forEach(r => {
-    const c = by[r.campaignId] || (by[r.campaignId] = { id: r.campaignId, name: r.campaignName, type: CHANNEL[r.campaignType] || r.campaignType || 'Other',
-      pos: [], neg: [], radius: [], broad: 0, noGeo: false });
-    if (r.kind === 'RADIUS') c.radius.push(r);
-    else if (r.kind === 'BROAD_EXCLUSIONS') c.broad += r.count || 0;
-    else if (r.kind === 'NO_LOCATION_TARGETS') c.noGeo = true;
-    else (r.excluded ? c.neg : c.pos).push(r);
-  });
-  campaigns = Object.values(by).sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
-  // Campaigns that share the exact same targeting
-  const sig = c => c.pos.map(r => r.geoId).sort().join(',') + '|' + c.radius.map(r => `${r.lat},${r.lng},${r.radiusMi}`).sort().join(';');
-  const counts = {}; campaigns.forEach(c => { c.sig = sig(c); counts[c.sig] = (counts[c.sig] || 0) + 1; });
-  campaigns.forEach(c => c.twins = counts[c.sig] - 1);
-}
+// ---------------- data API (for the page hosted outside Google) ----------------
+// The standalone page (viewer.html) posts JSON here instead of using
+// google.script.run, so it never depends on which Google accounts the
+// browser is signed into. Same password check as the built-in page.
+var API_ACTIONS = { login: 1, getAccounts: 1, getAccount: 1, getShapes: 1,
+  geocode: 1, getCustomers: 1, saveCustomers: 1, clearCustomers: 1 };
 
-// ---------- rail ----------
-function renderRail() {
-  const g = $('groups');
-  if (!campaigns.length) { g.innerHTML = '<div class="empty">No active campaigns in this account.</div>'; return; }
-  let h = `<div class="group"><button class="camp" data-id="all" aria-pressed="false"><span class="nm">All active campaigns</span>
-    <span class="sub">Every location and radius any campaign targets</span></button></div>`;
-  [...new Set(campaigns.map(c => c.type))].forEach(type => {
-    const list = campaigns.filter(c => c.type === type);
-    h += `<div class="group"><h2>${esc(type)} · ${list.length}</h2>`;
-    list.forEach(c => {
-      const zips = c.pos.filter(r => r.targetType === 'Postal Code').length;
-      h += `<button class="camp" data-id="${esc(c.id)}" aria-pressed="false"><span class="nm">${esc(c.name)}</span>
-        ${c.twins ? `<span class="sub">Same targeting as ${c.twins} other campaign${c.twins > 1 ? 's' : ''}</span>` : ''}
-        <span class="chips"><span class="chip">${c.pos.length} loc</span>${c.radius.length ? `<span class="chip">${c.radius.length} radius</span>` : ''}
-        ${zips ? '<span class="chip warn">ZIP targeting</span>' : ''}${c.noGeo ? '<span class="chip warn">No location targets</span>' : ''}</span></button>`;
-    });
-    h += '</div>';
-  });
-  g.innerHTML = h;
-  g.querySelectorAll('.camp').forEach(b => b.addEventListener('click', () => select(b.dataset.id)));
-}
-
-function current() {
-  if (selected !== 'all') return campaigns.find(c => c.id === selected);
-  const seen = {}, rseen = {}, all = { id: 'all', name: 'All active campaigns', type: shortName(account.name), pos: [], neg: [], radius: [], broad: 0, noGeo: false };
-  campaigns.forEach(c => {
-    c.pos.forEach(r => { if (!seen[r.geoId]) { seen[r.geoId] = 1; all.pos.push(r); } });
-    c.radius.forEach(r => { const k = `${r.lat},${r.lng},${r.radiusMi}`; if (!rseen[k]) { rseen[k] = 1; all.radius.push(r); } });
-    if (c.noGeo) all.noGeo = true;
-  });
-  // In the overview, only show exclusions every campaign shares
-  const geoCamps = campaigns.filter(c => c.pos.length || c.radius.length);
-  const negSets = geoCamps.map(c => new Set(c.neg.map(r => r.geoId)));
-  const negSeen = {};
-  geoCamps.forEach(c => c.neg.forEach(r => { if (!negSeen[r.geoId] && negSets.every(s => s.has(r.geoId))) { negSeen[r.geoId] = 1; all.neg.push(r); } }));
-  return all;
-}
-
-function select(id) {
-  selected = id;
-  document.querySelectorAll('.camp').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === id)));
-  const c = current();
-  $('viewTitle').textContent = c ? c.name : '';
-  draw(); renderTable();
-}
-
-// ---------- drawing ----------
-function draw() {
-  layers.geo.clearLayers(); layers.radius.clearLayers();
-  const c = account && current();
-  if (!c) { $('detail').hidden = true; return; }
-  const bounds = L.latLngBounds([]);
-  const addGeo = (r, ex) => {
-    const g = shapes[r.geoId]; if (!g) return;
-    const zip = r.targetType === 'Postal Code';
-    const lyr = L.geoJSON(g, { style: () => ex
-      ? { color: css('--exclude'), weight: 2, dashArray: '5 4', fillColor: css('--exclude'), fillOpacity: .1 }
-      : { color: css('--target'), weight: zip ? 1 : 1.5, fillColor: css('--target-fill'), fillOpacity: zip ? .25 : .35 } });
-    lyr.bindTooltip(`<b>${esc(r.geoName)}</b><br>${esc(r.targetType)} · ${ex ? 'Excluded' : 'Targeted'}`, { sticky: true });
-    layers.geo.addLayer(lyr);
-    if (!ex) bounds.extend(lyr.getBounds());
-  };
-  c.neg.forEach(r => addGeo(r, true));
-  c.pos.forEach(r => addGeo(r, false));
-  const rc = css('--radius');
-  c.radius.forEach(r => {
-    if (r.lat == null) return;
-    const m = r.radiusMi * 1609.344;
-    const circ = L.circle([r.lat, r.lng], { radius: m, color: rc, weight: 1.5, fillColor: rc, fillOpacity: .08, dashArray: r.excluded ? '5 4' : null });
-    circ.bindTooltip(`<b>${r.radiusMi} mi radius</b>${r.excluded ? ' · Excluded' : ''}<br>${r.lat.toFixed(4)}, ${r.lng.toFixed(4)}`, { sticky: true });
-    layers.radius.addLayer(circ);
-    layers.radius.addLayer(L.circleMarker([r.lat, r.lng], { radius: 2.5, weight: 0, fillColor: rc, fillOpacity: 1, interactive: false }));
-    if (!r.excluded) bounds.extend(L.latLng(r.lat, r.lng).toBounds(m * 2));
-  });
-  if (bounds.isValid()) map.fitBounds(bounds, innerWidth > 760 ? { paddingTopLeft: [30, 30], paddingBottomRight: [370, 30], maxZoom: 12 } : { padding: [20, 20], maxZoom: 12 });
-  renderDetail(c);
-}
-
-function renderDetail(c) {
-  const byType = rows => rows.reduce((a, r) => { (a[r.targetType] = a[r.targetType] || []).push(r); return a; }, {});
-  const pos = byType(c.pos), neg = byType(c.neg);
-  const types = o => Object.keys(o).sort((a, b) => (ORDER.indexOf(a) + 99) % 99 - (ORDER.indexOf(b) + 99) % 99);
-  const list = rows => rows.map(r => shapes[r.geoId] ? esc(r.geoName)
-    : `<span class="off" title="No boundary shape available">${esc(r.geoName)}*</span>`).join(', ');
-  const zips = (pos['Postal Code'] || []).length;
-  const sizes = {}; c.radius.forEach(r => sizes[r.radiusMi] = (sizes[r.radiusMi] || 0) + 1);
-  let h = `<header><span class="eyebrow">${esc(c.type)}</span><div style="font-weight:700;line-height:1.3;overflow-wrap:anywhere">${esc(c.name)}</div>
-    <div class="chips"><span class="chip">${c.pos.length} locations</span><span class="chip">${c.radius.length} radius</span>
-    <span class="chip">${c.neg.length + c.broad} exclusions</span>${zips ? `<span class="chip warn">${zips} ZIP targets</span>` : ''}</div></header>`;
-  if (zips) h += `<div class="flag"><strong>HEC check</strong>Targets ${zips} ZIP code${zips > 1 ? 's' : ''}. Google's housing, employment and credit policy doesn't allow postal-code targeting for dealer accounts. Swap these for city, county or radius targets.</div>`;
-  if (c.noGeo && c.id !== 'all') h += `<div class="flag"><strong>No location targets</strong>This campaign has no location or radius targets, so it can show ads in any country.</div>`;
-  if (c.noGeo && c.id === 'all') h += `<div class="flag"><strong>No location targets</strong>At least one active campaign has no location or radius targets. Look for the tag in the list.</div>`;
-  h += `<div class="sec"><h3>Targeted <b>${c.pos.length}</b></h3>`;
-  types(pos).forEach(k => h += `<div class="names"><span class="eyebrow" style="font-size:10px">${esc(k)} · ${pos[k].length}</span><br>${list(pos[k])}</div>`);
-  if (!c.pos.length) h += '<div class="note">None.</div>';
-  h += `</div>`;
-  if (c.radius.length) h += `<div class="sec"><h3>Radius <b>${c.radius.length}</b></h3><div class="chips">${Object.keys(sizes).map(Number).sort((a, b) => a - b)
-    .map(k => `<span class="chip">${sizes[k]} × ${k} mi</span>`).join('')}</div></div>`;
-  h += `<div class="sec"><h3>Excluded <b>${c.neg.length + c.broad}</b></h3>`;
-  types(neg).forEach(k => h += `<div class="names"><span class="eyebrow" style="font-size:10px">${esc(k)} · ${neg[k].length}</span><br>${list(neg[k])}</div>`);
-  if (c.broad) h += `<div class="note">Plus ${c.broad} country and state exclusions, not drawn.</div>`;
-  if (c.id === 'all') h += `<div class="note">Shows exclusions every active campaign shares. Pick a campaign to see its own.</div>`;
-  h += `</div><div class="sec"><div class="note">Names marked * have no public boundary shape (DMAs, neighborhoods, PO-box ZIPs, some unincorporated places), so they're listed but not drawn.</div></div>`;
-  $('detail').innerHTML = h; $('detail').hidden = view !== 'map';
-}
-
-// ---------- table ----------
-function renderTable() {
-  if (!account) return;
-  const q = $('tableFilter').value.trim().toLowerCase();
-  const list = selected === 'all' ? campaigns : campaigns.filter(c => c.id === selected);
-  const rows = [];
-  list.forEach(c => {
-    c.pos.concat(c.neg).forEach(r => rows.push([c.name, r.geoName, r.targetType, r.excluded, '']));
-    c.radius.forEach(r => rows.push([c.name, `${r.lat}, ${r.lng}`, 'Radius', r.excluded, `${r.radiusMi} mi`]));
-    if (c.broad) rows.push([c.name, `${c.broad} countries and states`, 'Summary', true, '']);
-    if (c.noGeo) rows.push([c.name, 'No location targets', 'Summary', false, '']);
-  });
-  const shown = rows.filter(r => !q || r.join(' ').toLowerCase().includes(q));
-  $('tbody').innerHTML = shown.map(r => `<tr class="${r[3] ? 'ex' : ''}"><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${esc(r[2])}</td>
-    <td>${r[3] ? 'Excluded' : 'Targeted'}</td><td class="num">${esc(r[4])}</td></tr>`).join('')
-    || '<tr><td colspan="5" class="note">No rows match.</td></tr>';
-}
-$('tableFilter').addEventListener('input', renderTable);
-
-// ---------- view switching ----------
-function setView(v) {
-  view = v;
-  $('tabMap').setAttribute('aria-selected', String(v === 'map'));
-  $('tabTable').setAttribute('aria-selected', String(v === 'table'));
-  $('mapView').hidden = v !== 'map'; $('mapView').style.display = v === 'map' ? 'flex' : 'none';
-  $('tableView').hidden = v !== 'table';
-  $('legend').style.visibility = v === 'map' ? 'visible' : 'hidden';
-  if (v === 'map') { map.invalidateSize(); if (account) $('detail').hidden = false; }
-}
-$('tabMap').addEventListener('click', () => setView('map'));
-$('tabTable').addEventListener('click', () => setView('table'));
-$('showRad').addEventListener('change', e => e.target.checked ? map.addLayer(layers.radius) : map.removeLayer(layers.radius));
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { draw(); drawCustomers(); });
-
-function showError(err) {
-  $('groups').innerHTML = `<div class="empty">Something went wrong: ${esc(err && err.message || err)}</div>`;
-}
-
-// ---------- sales and service customers ----------
-// point: [lat, lng, type, year, make, model, purchaseType, saleDate, serviceDate]
-let custInfo = null, csvRows = null, csvHeaders = [];
-const F = { yMin: '', yMax: '', makes: new Set(), models: new Set(), purch: new Set(), sFrom: '', sTo: '', vFrom: '', vTo: '', modelQ: '' };
-function resetFilters() {
-  Object.assign(F, { yMin: '', yMax: '', sFrom: '', sTo: '', vFrom: '', vTo: '', modelQ: '' });
-  F.makes.clear(); F.models.clear(); F.purch.clear();
-  ['fSaleFrom', 'fSaleTo', 'fSvcFrom', 'fSvcTo', 'fModelSearch'].forEach(id => $(id).value = '');
-}
-function loadCustomers(id) {
-  clearCust(); custInfo = null; resetFilters(); renderCustLegend(); renderFilters();
-  return call('getCustomers', id).then(info => {
-    if (!account || account.id !== id) return;
-    custInfo = info; drawCustomers(); renderFilters();
-  }).catch(() => {});
-}
-const activeFilters = () => [F.yMin || F.yMax, F.makes.size, F.models.size, F.purch.size, F.sFrom || F.sTo, F.vFrom || F.vTo].filter(Boolean).length;
-function passes(p) {
-  const yr = p[3];
-  if ((F.yMin || F.yMax) && (!yr || (F.yMin && yr < F.yMin) || (F.yMax && yr > F.yMax))) return false;
-  if (F.makes.size && !F.makes.has(p[4])) return false;
-  if (F.models.size && !F.models.has(p[4] + '|' + p[5])) return false;
-  if (F.purch.size && p[6] && !F.purch.has(p[6])) return false;
-  if (p[7] && ((F.sFrom && p[7] < F.sFrom) || (F.sTo && p[7] > F.sTo))) return false;
-  if (p[8] && ((F.vFrom && p[8] < F.vFrom) || (F.vTo && p[8] > F.vTo))) return false;
-  return true;
-}
-let shown = [];
-function drawCustomers() {
-  clearCust();
-  shown = custInfo ? custInfo.points.filter(passes) : [];
-  const edge = css('--panel');
-  CUST_TYPES.forEach(t => {
-    const c = css(t.color);
-    layers.cust[t.k].addLayers(shown.filter(p => (p[2] || 'O') === t.k)
-      .map(p => L.circleMarker([p[0], p[1]], { radius: 4, weight: 1, color: edge, fillColor: c, fillOpacity: .9, interactive: false })));
-  });
-  renderCustLegend();
-  const total = custInfo ? custInfo.points.length : 0, n = activeFilters();
-  $('fltCount').textContent = total ? `Showing ${shown.length.toLocaleString()} of ${total.toLocaleString()} customers.` : '';
-  $('fltBadge').hidden = !n; $('fltBadge').textContent = `${n} on`;
-}
-let redrawTimer;
-const redraw = () => { clearTimeout(redrawTimer); redrawTimer = setTimeout(() => { drawCustomers(); renderFilters(true); }, 120); };
-
-function renderCustLegend() {
-  const counts = {}; shown.forEach(p => counts[p[2] || 'O'] = (counts[p[2] || 'O'] || 0) + 1);
-  const all = {}; (custInfo ? custInfo.points : []).forEach(p => all[p[2] || 'O'] = 1);
-  $('custLegend').innerHTML = CUST_TYPES.filter(t => all[t.k]).map(t =>
-    `<label for="showCust${t.k}"><input type="checkbox" id="showCust${t.k}" data-k="${t.k}" ${custHidden[t.k] ? '' : 'checked'}>` +
-    `<i class="sw cu" style="--c:var(${t.color})"></i>${t.name} (${(counts[t.k] || 0).toLocaleString()})</label>`).join('');
-  $('custLegend').querySelectorAll('input').forEach(cb => cb.addEventListener('change', e => {
-    const k = e.target.dataset.k; custHidden[k] = !e.target.checked;
-    e.target.checked ? map.addLayer(layers.cust[k]) : map.removeLayer(layers.cust[k]);
-  }));
-  CUST_TYPES.forEach(t => { if (custHidden[t.k]) map.removeLayer(layers.cust[t.k]); else if (!map.hasLayer(layers.cust[t.k])) map.addLayer(layers.cust[t.k]); });
-  $('custOpen').hidden = !account;
-}
-
-// ---------- filter panel ----------
-const tally = (pts, key) => { const m = new Map(); pts.forEach(p => { const k = key(p); if (k) m.set(k, (m.get(k) || 0) + 1); }); return m; };
-function checkList(el, entries, selected, label) {
-  el.innerHTML = entries.length ? entries.map(([k, n]) =>
-    `<label><input type="checkbox" value="${esc(k)}" ${selected.has(k) ? 'checked' : ''}>${esc(label ? label(k) : k)}<span class="n">${n.toLocaleString()}</span></label>`).join('')
-    : '<span class="none">None in this upload.</span>';
-  el.querySelectorAll('input').forEach(cb => cb.addEventListener('change', e => {
-    e.target.checked ? selected.add(e.target.value) : selected.delete(e.target.value);
-    if (el.id === 'fMake') [...F.models].forEach(m => { if (F.makes.size && !F.makes.has(m.split('|')[0])) F.models.delete(m); });
-    redraw();
-  }));
-}
-function renderFilters(keepYears) {
-  const pts = custInfo ? custInfo.points : [];
-  $('custFilters').hidden = !pts.length;
-  if (!pts.length) return;
-  const years = [...new Set(pts.map(p => p[3]).filter(Boolean))].sort();
-  if (!keepYears) {
-    const opts = '<option value="">Any</option>' + years.map(y => `<option>${y}</option>`).join('');
-    $('fYearMin').innerHTML = opts; $('fYearMax').innerHTML = opts;
-  }
-  $('fYearMin').value = F.yMin; $('fYearMax').value = F.yMax;
-  const byCount = m => [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  checkList($('fMake'), byCount(tally(pts, p => p[4])), F.makes);
-  const q = F.modelQ.toLowerCase();
-  const models = byCount(tally(pts.filter(p => !F.makes.size || F.makes.has(p[4])), p => p[5] ? p[4] + '|' + p[5] : ''))
-    .filter(([k]) => !q || k.toLowerCase().includes(q) || F.models.has(k));
-  checkList($('fModel'), models, F.models, k => { const [mk, md] = k.split('|'); return F.makes.size === 1 ? md : `${md} (${mk || '?'})`; });
-  checkList($('fPurch'), byCount(tally(pts, p => p[6])), F.purch);
-}
-$('fYearMin').addEventListener('change', e => { F.yMin = e.target.value; redraw(); });
-$('fYearMax').addEventListener('change', e => { F.yMax = e.target.value; redraw(); });
-$('fModelSearch').addEventListener('input', e => { F.modelQ = e.target.value; renderFilters(true); });
-[['fSaleFrom', 'sFrom'], ['fSaleTo', 'sTo'], ['fSvcFrom', 'vFrom'], ['fSvcTo', 'vTo']].forEach(([id, k]) =>
-  $(id).addEventListener('change', e => { F[k] = e.target.value; redraw(); }));
-$('fltClear').addEventListener('click', () => { resetFilters(); drawCustomers(); renderFilters(); });
-
-// ---------- upload window ----------
-const custMsg = (t, err) => { $('custMsg').textContent = t || ''; $('custMsg').className = 'msg' + (err ? ' err' : ''); };
-const GROUP_NAME = { sales: 'Sales', service: 'Service' };
-function renderSaved() {
-  const ups = custInfo ? custInfo.uploads || [] : [];
-  const has = g => ups.some(u => u.group === g);
-  $('custSaved').hidden = !ups.length;
-  $('custSaved').innerHTML = ups.length ? `<strong>Saved for ${esc(shortName(account.name))}</strong>` + ups.map(u =>
-    `<div>${GROUP_NAME[u.group]}: ${u.count.toLocaleString()} points from "${esc(u.label)}", uploaded ${esc(u.uploaded)}</div>`).join('') +
-    '<div class="note">A new sales file replaces saved sales points; a new service file replaces saved service points.</div>' : '';
-  [['clrSales', has('sales')], ['clrService', has('service')], ['clrAll', has('sales') && has('service')]].forEach(([id, show]) => {
-    const b = $(id); b.hidden = !show; b.dataset.armed = ''; b.textContent = { clrSales: 'Remove sales', clrService: 'Remove service', clrAll: 'Remove all' }[id];
-  });
-}
-function openCustModal() {
-  csvRows = null; $('custFile').value = ''; $('custMap').hidden = true; $('custBar').hidden = true; custMsg('');
-  $('custGo').disabled = true; $('custLabel').value = '';
-  renderSaved();
-  $('custModal').hidden = false; $('custFile').focus();
-}
-$('custOpen').addEventListener('click', openCustModal);
-$('custClose').addEventListener('click', () => { $('custModal').hidden = true; });
-
-// Guess columns from common DMS export headers.
-const GUESS = {
-  colStreet: /^(street|address|address ?1|addr ?1|street ?address|home ?address|customer ?address|mailing ?address|address ?line ?1)$/i,
-  colCity: /^(city|town|customer ?city|home ?city)$/i,
-  colState: /^(state|st|province|customer ?state|home ?state)$/i,
-  colZip: /^(zip|zip ?code|postal|postal ?code|zip5|customer ?zip|home ?zip)$/i,
-  colCat: /^(category|new ?\/ ?used|n ?\/ ?u|vehicle ?type|stock ?type)$/i,
-  colSrc: /^(source|record ?type|src|data ?source)$/i,
-  colYear: /^(year|yr|model ?year|veh(icle)? ?year)$/i,
-  colMake: /^(make|veh(icle)? ?make)$/i,
-  colModel: /^(model|veh(icle)? ?model)$/i,
-  colPurch: /^(purchase ?type|payment ?type|finance ?type|deal ?type|sale ?type)$/i,
-  colSaleDate: /^(date|sale ?date|sold ?date|deal ?date|contract ?date|purchase ?date|delivery ?date)$/i,
-  colSvcDate: /^(last ?service|last ?service ?date|service ?date|last ?ro ?date|ro ?date|last ?visit)$/i
-};
-// New / Used from the category column; N/A or a 2-svc source means service.
-function classify(cat, src) {
-  cat = String(cat || '').trim().toLowerCase(); src = String(src || '').trim().toLowerCase();
-  if (cat === 'new') return 'N';
-  if (cat === 'used') return 'U';
-  if (/svc|service/.test(src) || /^2\b/.test(src) || cat === 'n/a' || cat === 'na') return 'S';
-  return 'O';
-}
-// Dates arrive as 11/20/2026, 2026-11-20, 11/20/26 10:15 AM or Excel day numbers.
-function normDate(v) {
-  const s = String(v || '').trim(); if (!s) return '';
-  const pad = n => String(n).padStart(2, '0');
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return `${m[1]}-${pad(m[2])}-${pad(m[3])}`;
-  m = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2}|\d{4})\b/);
-  if (m) { const y = m[3].length === 2 ? (Number(m[3]) > 50 ? '19' : '20') + m[3] : m[3]; return `${y}-${pad(m[1])}-${pad(m[2])}`; }
-  if (/^\d{5}(\.\d+)?$/.test(s)) { const d = new Date(Date.UTC(1899, 11, 30) + Number(s) * 86400000); return d.toISOString().slice(0, 10); }
-  const d = new Date(s); return isNaN(d) ? '' : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-const normYear = v => { const m = String(v || '').match(/\b(19|20)\d{2}\b/); return m ? m[0] : ''; };
-const up = v => String(v || '').trim().replace(/\s+/g, ' ').toUpperCase();
-const titleCase = v => String(v || '').trim().toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
-
-$('custFile').addEventListener('change', e => {
-  const f = e.target.files[0]; if (!f) return;
-  custMsg('Reading file…');
-  Papa.parse(f, { header: true, skipEmptyLines: 'greedy', complete: res => {
-    csvRows = res.data; csvHeaders = res.meta.fields || [];
-    if (!csvRows.length || !csvHeaders.length) { custMsg('That file has no rows. Check that it is a CSV with a header row.', true); return; }
-    if (csvRows.length > 25000) { custMsg(`That file has ${csvRows.length.toLocaleString()} rows. Split it into files of 25,000 or fewer.`, true); csvRows = null; return; }
-    const used = new Set();
-    Object.keys(GUESS).forEach(id => {
-      const guess = csvHeaders.find(hd => !used.has(hd) && GUESS[id].test(hd.trim()));
-      if (guess) used.add(guess);
-      $(id).innerHTML = '<option value="">(none)</option>' + csvHeaders.map(hd => `<option ${hd === guess ? 'selected' : ''}>${esc(hd)}</option>`).join('');
-    });
-    $('custLabel').value = f.name.replace(/\.csv$/i, '').slice(0, 80);
-    $('custMap').hidden = false; $('custGo').disabled = false;
-    custMsg(`${csvRows.length.toLocaleString()} rows found. Check the columns, then map them. If the street column holds the full address, leave city, state and ZIP set to (none).`);
-  }, error: () => custMsg('Could not read that file. Save it as CSV and try again.', true) });
-});
-
-$('custGo').addEventListener('click', async () => {
-  const col = id => $(id).value, val = (r, id) => col(id) ? r[col(id)] : '';
-  if (!col('colStreet')) { custMsg('Pick the street address column.', true); return; }
-  const rows = [], extra = {};
-  csvRows.forEach((r, i) => {
-    const street = String(val(r, 'colStreet') || '').trim();
-    if (!street) return;
-    rows.push({ i, street, city: val(r, 'colCity'), state: val(r, 'colState'), zip: val(r, 'colZip') });
-    // Only these fields are kept with each point. Names and other columns never leave the browser.
-    extra[i] = [classify(val(r, 'colCat'), val(r, 'colSrc')), normYear(val(r, 'colYear')), up(val(r, 'colMake')), up(val(r, 'colModel')),
-      titleCase(val(r, 'colPurch')), normDate(val(r, 'colSaleDate')), normDate(val(r, 'colSvcDate'))];
-  });
-  if (!rows.length) { custMsg('No addresses found in that column.', true); return; }
-  const acctId = account.id, label = $('custLabel').value.trim() || 'Customers';
-  $('custGo').disabled = true; $('custClose').disabled = true; $('custBar').hidden = false;
-  const chunks = []; for (let k = 0; k < rows.length; k += 500) chunks.push(rows.slice(k, k + 500));
-  const points = []; let done = 0, next = 0, failed = 0;
-  const step = () => { $('custBarFill').style.width = Math.round(done / rows.length * 100) + '%'; custMsg(`Finding coordinates: ${done.toLocaleString()} of ${rows.length.toLocaleString()} addresses…`); };
-  step();
-  const worker = async () => {
-    while (next < chunks.length) {
-      const ch = chunks[next++];
-      let res = null;
-      for (let attempt = 0; attempt < 2 && !res; attempt++) { try { res = await call('geocode', ch); } catch (e) { if (attempt) failed += ch.length; } }
-      (res || []).forEach(p => points.push([p.lat, p.lng, ...(extra[p.i] || ['O'])]));
-      done += ch.length; step();
-    }
-  };
+function doPost(e) {
+  var out;
   try {
-    await Promise.all([worker(), worker(), worker()]);
-    csvRows = null; // drop the file's contents from the page
-    if (!points.length) throw new Error('None of the addresses could be matched. Check the column choices.');
-    custMsg(`Saving ${points.length.toLocaleString()} points…`);
-    const saved = await call('saveCustomers', acctId, label, points);
-    const missed = rows.length - points.length;
-    const summary = typeSummary(points);
-    if (account && account.id === acctId) await loadCustomers(acctId);
-    renderSaved();
-    custMsg(`Mapped ${saved.saved.toLocaleString()} of ${rows.length.toLocaleString()} customers: ${summary}.` +
-      (missed ? ` ${missed.toLocaleString()} couldn't be matched to an address${failed ? ` (${failed.toLocaleString()} because the geocoder didn't respond — try again later)` : ''}.` : ''));
+    var req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (!API_ACTIONS[req.action]) throw new Error('Unknown request.');
+    var result;
+    if (req.action === 'login') result = login(req.password);
+    else if (req.action === 'getAccounts') result = getAccounts(req.token);
+    else if (req.action === 'getAccount') result = getAccount(req.token, req.customerId);
+    else if (req.action === 'getShapes') result = getShapes(req.token, req.targets || []);
+    else if (req.action === 'geocode') result = geocode(req.token, req.rows || []);
+    else if (req.action === 'getCustomers') result = getCustomers(req.token, req.customerId);
+    else if (req.action === 'saveCustomers') result = saveCustomers(req.token, req.customerId, req.label, req.points || []);
+    else result = clearCustomers(req.token, req.customerId, req.group);
+    out = { ok: true, result: result };
   } catch (err) {
-    custMsg(String(err && err.message || err), true);
-  } finally {
-    $('custClose').disabled = false; $('custFile').value = ''; $('custMap').hidden = true;
+    out = { ok: false, error: String(err && err.message || err) };
   }
-});
-const typeSummary = pts => { const c = {}; pts.forEach(p => c[p[2] || 'O'] = (c[p[2] || 'O'] || 0) + 1);
-  return CUST_TYPES.filter(t => c[t.k]).map(t => `${c[t.k].toLocaleString()} ${t.name.toLowerCase()}`).join(', '); };
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
 
-// Remove sales, service or everything for this account (click twice to confirm).
-['clrSales', 'clrService', 'clrAll'].forEach(id => $(id).addEventListener('click', () => {
-  const b = $(id), group = b.dataset.group;
-  if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Click again to confirm'; return; }
-  b.disabled = true;
-  const acctId = account.id;
-  call('clearCustomers', acctId, group).then(() => loadCustomers(acctId)).then(() => {
-    renderSaved(); custMsg(group === 'all' ? 'All saved points removed.' : `Saved ${group} points removed.`);
-  }).catch(err => custMsg(String(err && err.message || err), true)).finally(() => { b.disabled = false; });
-}));
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('custModal').hidden && !$('custClose').disabled) $('custModal').hidden = true; });
+// ---------------- sales customer points ----------------
+// The page reads the CSV in the browser and sends only the address fields
+// here in batches. They go once to the US Census geocoder and are never
+// stored or logged. Only coordinates rounded to 3 decimals (about 100 m)
+// are saved, on the "Customers" tab: one block of rows per account.
 
-if (token) loadAccounts(); else showGate();
-</script>
-</body>
-</html>
+var CUSTOMER_PRECISION = 3;
+var GEOCODER = 'https://geocoding.geo.census.gov/geocoder/locations/addressbatch';
+
+/** rows: [{i, street, city, state, zip}] (max 1,000). Returns [{i, lat, lng}] for matches. */
+function geocode(token, rows) {
+  checkToken_(token);
+  if (!rows.length) return [];
+  if (rows.length > 1000) throw new Error('Send at most 1,000 addresses per request.');
+  var clean = function (s) { return String(s == null ? '' : s).replace(/["\r\n]/g, ' ').trim(); };
+  var csv = rows.map(function (r) {
+    return [Number(r.i), clean(r.street), clean(r.city), clean(r.state), clean(r.zip)]
+      .map(function (v) { return '"' + v + '"'; }).join(',');
+  }).join('\n');
+  var resp = UrlFetchApp.fetch(GEOCODER, {
+    method: 'post', muteHttpExceptions: true,
+    payload: { addressFile: Utilities.newBlob(csv, 'text/csv', 'addresses.csv'), benchmark: 'Public_AR_Current' }
+  });
+  if (resp.getResponseCode() !== 200) throw new Error('The Census geocoder answered ' + resp.getResponseCode() + '. Try again in a minute.');
+  var out = [];
+  Utilities.parseCsv(resp.getContentText()).forEach(function (f) {
+    if (f[2] !== 'Match' || !f[5]) return;
+    var ll = f[5].split(',');
+    var lng = round_(Number(ll[0]), CUSTOMER_PRECISION), lat = round_(Number(ll[1]), CUSTOMER_PRECISION);
+    if (isFinite(lat) && isFinite(lng)) out.push({ i: Number(f[0]), lat: lat, lng: lng });
+  });
+  return out;
+}
+
+// Saved per point. No names, addresses or deal numbers.
+var CUST_HEADERS = ['customer_id', 'label', 'uploaded', 'lat', 'lng', 'type',
+  'year', 'make', 'model', 'purchase_type', 'sale_date', 'service_date'];
+var CUST_COLS = CUST_HEADERS.length;
+
+function customerSheet_() {
+  var ss = SpreadsheetApp.openById(APP.SPREADSHEET_ID);
+  var sh = ss.getSheetByName('Customers');
+  if (!sh) {
+    sh = ss.insertSheet('Customers');
+    sh.setFrozenRows(1);
+  }
+  if (sh.getRange(1, CUST_COLS).getValue() !== CUST_HEADERS[CUST_COLS - 1]) {
+    sh.getRange(1, 1, 1, CUST_COLS).setValues([CUST_HEADERS]).setFontWeight('bold'); // new or older tab
+  }
+  return sh;
+}
+
+// Finds an account's rows (kept together in one block).
+function customerBlock_(sh, customerId) {
+  var hits = sh.getRange('A:A').createTextFinder(customerId).matchEntireCell(true).findAll();
+  if (!hits.length) return null;
+  var rows = hits.map(function (h) { return h.getRow(); });
+  var first = Math.min.apply(null, rows), last = Math.max.apply(null, rows);
+  return { first: first, count: last - first + 1, hits: rows.length };
+}
+
+function getCustomers(token, customerId) {
+  checkToken_(token);
+  customerId = String(customerId).replace(/\D/g, '');
+  var v = readCustomerRows_(customerSheet_(), customerId);
+  var uploads = {};
+  v.forEach(function (r) {
+    var g = groupOf_(r[5]), k = g + '|' + r[1] + '|' + fmtDate_(r[2]);
+    if (!uploads[k]) uploads[k] = { group: g, label: String(r[1]), uploaded: fmtDate_(r[2]), count: 0 };
+    uploads[k].count++;
+  });
+  // points: [lat, lng, type, year, make, model, purchase type, sale date, service date]
+  return {
+    uploads: Object.keys(uploads).map(function (k) { return uploads[k]; }),
+    points: v.map(function (r) {
+      return [Number(r[3]), Number(r[4]), CUSTOMER_TYPES[r[5]] ? String(r[5]) : 'O',
+        String(r[6] || ''), String(r[7] || ''), String(r[8] || ''), String(r[9] || ''), fmtDate_(r[10]), fmtDate_(r[11])];
+    })
+  };
+}
+
+// N = new car sale, U = used car sale, S = service, O = other / not given
+var CUSTOMER_TYPES = { N: 1, U: 1, S: 1, O: 1 };
+// Service points and sales points (new, used, other) are replaced and cleared separately.
+function groupOf_(type) { return type === 'S' ? 'service' : 'sales'; }
+
+function readCustomerRows_(sh, customerId) {
+  var b = customerBlock_(sh, customerId);
+  if (!b) return [];
+  return sh.getRange(b.first, 1, b.count, CUST_COLS).getValues().filter(function (r) { return String(r[0]) === customerId; });
+}
+
+// Swaps an account's rows for `keep` (existing rows) plus `add` (new rows).
+function writeCustomerRows_(sh, customerId, rows) {
+  removeBlock_(sh, customerId);
+  if (!rows.length) return;
+  var start = sh.getLastRow() + 1;
+  // Plain text so Sheets doesn't turn IDs, years and dates into numbers or dates.
+  sh.getRange(start, 1, rows.length, CUST_COLS).setNumberFormat('@').setValues(rows.map(function (r) {
+    return r.map(function (x) { return x instanceof Date ? fmtDate_(x) : x; });
+  }));
+}
+
+/** Saves an upload. Replaces the account's saved points of the same group
+ *  (sales or service) that the file contains, and keeps the other group.
+ *  points: [[lat, lng, type, year, make, model, purchaseType, saleDate, serviceDate], ...] */
+function saveCustomers(token, customerId, label, points) {
+  checkToken_(token);
+  customerId = String(customerId).replace(/\D/g, '');
+  if (!customerId) throw new Error('No account selected.');
+  if (points.length > 25000) throw new Error('That file has too many rows (25,000 max).');
+  var today = Utilities.formatDate(new Date(), 'America/Chicago', 'yyyy-MM-dd');
+  label = String(label || 'Customers').slice(0, 80);
+  var txt = function (v) { return String(v == null ? '' : v).trim().slice(0, 40); };
+  var day = function (v) { v = txt(v); return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : ''; };
+  var rows = [], groups = {};
+  points.forEach(function (p) {
+    var lat = round_(Number(p[0]), CUSTOMER_PRECISION), lng = round_(Number(p[1]), CUSTOMER_PRECISION);
+    var type = CUSTOMER_TYPES[p[2]] ? String(p[2]) : 'O';
+    var year = /^\d{4}$/.test(txt(p[3])) ? txt(p[3]) : '';
+    if (isFinite(lat) && isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+      rows.push([customerId, label, today, lat, lng, type, year, txt(p[4]), txt(p[5]), txt(p[6]), day(p[7]), day(p[8])]);
+      groups[groupOf_(type)] = 1;
+    }
+  });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var sh = customerSheet_();
+    var keep = readCustomerRows_(sh, customerId).filter(function (r) { return !groups[groupOf_(r[5])]; });
+    writeCustomerRows_(sh, customerId, keep.concat(rows));
+  } finally { lock.releaseLock(); }
+  return { saved: rows.length, replaced: Object.keys(groups), label: label, uploaded: today };
+}
+
+/** group: 'sales', 'service' or 'all' */
+function clearCustomers(token, customerId, group) {
+  checkToken_(token);
+  customerId = String(customerId).replace(/\D/g, '');
+  group = group === 'sales' || group === 'service' ? group : 'all';
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var sh = customerSheet_();
+    if (group === 'all') removeBlock_(sh, customerId);
+    else writeCustomerRows_(sh, customerId, readCustomerRows_(sh, customerId).filter(function (r) { return groupOf_(r[5]) !== group; }));
+  } finally { lock.releaseLock(); }
+  return { cleared: group };
+}
+
+function removeBlock_(sh, customerId) {
+  var b = customerBlock_(sh, customerId);
+  if (!b) return;
+  if (b.hits === b.count) {
+    // Sheets won't delete every row under the header, so clear instead in that case.
+    if (b.first === 2 && b.count === sh.getLastRow() - 1) sh.getRange(2, 1, b.count, CUST_COLS).clearContent();
+    else sh.deleteRows(b.first, b.count);
+    return;
+  }
+  // Block isn't contiguous (edited by hand): rebuild the tab without this account.
+  var all = sh.getRange(2, 1, sh.getLastRow() - 1, CUST_COLS).getValues().filter(function (r) { return String(r[0]) !== customerId; });
+  sh.getRange(2, 1, sh.getLastRow() - 1, CUST_COLS).clearContent();
+  if (all.length) sh.getRange(2, 1, all.length, CUST_COLS).setNumberFormat('@').setValues(all);
+}
+
+function round_(n, d) { var f = Math.pow(10, d); return Math.round(n * f) / f; }
+
+// ---------------- data ----------------
+
+function getAccounts(token) {
+  checkToken_(token);
+  var sh = SpreadsheetApp.openById(APP.SPREADSHEET_ID).getSheetByName('Accounts');
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 6).getValues().map(function (r) {
+    return { id: String(r[0]), name: String(r[1]), campaigns: r[2], date: fmtDate_(r[5]) };
+  });
+}
+
+function getAccount(token, customerId) {
+  checkToken_(token);
+  customerId = String(customerId).replace(/\D/g, '');
+  var ss = SpreadsheetApp.openById(APP.SPREADSHEET_ID);
+  var acc = ss.getSheetByName('Accounts');
+  var idx = acc.getRange(2, 1, Math.max(acc.getLastRow() - 1, 1), 6).getValues()
+    .filter(function (r) { return String(r[0]) === customerId; })[0];
+  if (!idx) throw new Error('That account is not in the export yet. Check that the Google Ads export script includes it.');
+
+  var rows = ss.getSheetByName('Targets').getRange(idx[3], 1, idx[4], 17).getValues();
+  return {
+    id: customerId, name: String(idx[1]), date: fmtDate_(idx[5]),
+    rows: rows.filter(function (r) { return String(r[1]) === customerId; }).map(function (r) {
+      return {
+        campaignId: String(r[3]), campaignName: String(r[4]), campaignType: String(r[5]),
+        kind: String(r[6]), excluded: r[7] === true || String(r[7]).toUpperCase() === 'TRUE',
+        geoId: String(r[8]), geoName: String(r[9]), canonical: String(r[10]),
+        targetType: String(r[11]), country: String(r[12]),
+        lat: r[13] === '' ? null : Number(r[13]), lng: r[14] === '' ? null : Number(r[14]),
+        radiusMi: r[15] === '' ? null : Number(r[15]), count: r[16] === '' ? null : Number(r[16])
+      };
+    })
+  };
+}
+
+// ---------------- shapes ----------------
+
+/**
+ * targets: [{geoId, geoName, canonical, targetType, country}]
+ * returns: {geoId: GeoJSON geometry | null}
+ */
+function getShapes(token, targets) {
+  checkToken_(token);
+  var byState = {}, out = {};
+  targets.forEach(function (t) {
+    var job = shapeJob_(t);
+    if (!job) { out[t.geoId] = null; return; }
+    (byState[job.fips] = byState[job.fips] || []).push(job);
+  });
+
+  Object.keys(byState).forEach(function (fips) {
+    var cache = readCache_(fips);
+    var missing = byState[fips].filter(function (j) { return !isFresh_(cache[j.geoId]); });
+    if (missing.length) {
+      var found = fetchShapes_(fips, missing);
+      if (found) {
+        var lock = LockService.getScriptLock();
+        lock.waitLock(20000);
+        try {
+          cache = readCache_(fips); // pick up anything another viewer saved meanwhile
+          var now = Date.now();
+          Object.keys(found).forEach(function (k) { cache[k] = { g: found[k], t: now }; });
+          writeCache_(fips, cache);
+        } finally { lock.releaseLock(); }
+      }
+      // If the Census service was down, older saved shapes are still used.
+    }
+    byState[fips].forEach(function (j) { out[j.geoId] = shapeOf_(cache[j.geoId]); });
+  });
+  return out;
+}
+
+// Works out which Census layer and name to look up for a Google location.
+function shapeJob_(t) {
+  if (t.country !== 'US') return null;
+  var parts = String(t.canonical || '').split(',');
+  var type = t.targetType;
+  var stateName = type === 'State' ? parts[0] : parts[parts.length - 2];
+  var fips = STATE_FIPS[stateName];
+  if (type === 'Postal Code') return { geoId: t.geoId, fips: fips || 'zip', kind: 'zcta', key: t.geoName };
+  if (!fips) return null;
+  if (type === 'City') return { geoId: t.geoId, fips: fips, kind: 'city', key: t.geoName };
+  if (type === 'County') {
+    return { geoId: t.geoId, fips: fips, kind: 'county',
+      key: t.geoName.replace(/ (County|Parish|Borough|Census Area|City and Borough|Municipality)$/, '') };
+  }
+  if (type === 'State') return { geoId: t.geoId, fips: fips, kind: 'state', key: t.geoName };
+  return null; // DMA, neighborhood, airport, university... no public boundary
+}
+
+// Returns {geoId: geometry|0} for what it could settle, or null if the Census service failed.
+function fetchShapes_(fips, jobs) {
+  var result = {};
+  try {
+    var groups = { city: [], county: [], zcta: [], state: [] };
+    jobs.forEach(function (j) { groups[j.kind].push(j); });
+
+    if (groups.city.length) {
+      var left = matchLayer_(LAYERS.place, fips, groups.city, result);
+      if (left.length) left = matchLayer_(LAYERS.cdp, fips, left, result);
+      left.forEach(function (j) { result[j.geoId] = 0; });
+    }
+    ['county', 'state', 'zcta'].forEach(function (k) {
+      if (!groups[k].length) return;
+      var layer = k === 'county' ? LAYERS.county : k === 'state' ? LAYERS.state : LAYERS.zcta;
+      matchLayer_(layer, k === 'zcta' ? null : fips, groups[k], result, k === 'zcta' ? 'ZCTA5' : 'BASENAME')
+        .forEach(function (j) { result[j.geoId] = 0; });
+    });
+    return result;
+  } catch (e) {
+    console.error('Census lookup failed for state ' + fips + ': ' + e);
+    return Object.keys(result).length ? result : null;
+  }
+}
+
+// Queries one Census layer for a batch of names; fills result, returns jobs with no match.
+function matchLayer_(layer, fips, jobs, result, field) {
+  field = field || 'BASENAME';
+  var left = [];
+  for (var i = 0; i < jobs.length; i += 25) {
+    var batch = jobs.slice(i, i + 25);
+    var names = {};
+    batch.forEach(function (j) { variants_(j.key).forEach(function (v) { names[v] = 1; }); });
+    var where = field + " IN (" + Object.keys(names).map(function (n) { return "'" + n.replace(/'/g, "''") + "'"; }).join(',') + ")";
+    if (fips && field === 'BASENAME') where += " AND STATE='" + fips + "'";
+
+    var resp = UrlFetchApp.fetch(APP.TIGER + layer + '/query', {
+      method: 'post', muteHttpExceptions: true,
+      payload: {
+        where: where, outFields: field, returnGeometry: 'true', outSR: '4326',
+        maxAllowableOffset: String(APP.SIMPLIFY), geometryPrecision: '5', f: 'geojson'
+      }
+    });
+    if (resp.getResponseCode() !== 200) throw new Error('HTTP ' + resp.getResponseCode());
+    var json = JSON.parse(resp.getContentText());
+    if (json.error) throw new Error(json.error.message);
+
+    var byKey = {};
+    (json.features || []).forEach(function (f) {
+      var k = norm_(f.properties[field]);
+      if (!byKey[k] && f.geometry) byKey[k] = f.geometry;
+    });
+    batch.forEach(function (j) {
+      var g = null;
+      variants_(j.key).some(function (v) { g = byKey[norm_(v)]; return !!g; });
+      if (g) result[j.geoId] = g; else left.push(j);
+    });
+  }
+  return left;
+}
+
+// "St. Petersburg" vs "Saint Petersburg", "Ft." vs "Fort", etc.
+function variants_(name) {
+  var v = [name];
+  var swaps = [[/^St\.? /, 'Saint '], [/^Saint /, 'St. '], [/^Ft\.? /, 'Fort '], [/^Fort /, 'Ft. '], [/^Mt\.? /, 'Mount '], [/^Mount /, 'Mt. ']];
+  swaps.forEach(function (s) { if (s[0].test(name)) v.push(name.replace(s[0], s[1])); });
+  return v;
+}
+function norm_(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+
+// ---------------- Drive cache ----------------
+
+function shapeFolder_() {
+  if (APP.SHAPE_FOLDER_ID) return DriveApp.getFolderById(APP.SHAPE_FOLDER_ID);
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('SHAPE_FOLDER_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
+  var folder = DriveApp.createFolder('Target GEO Viewer shapes');
+  props.setProperty('SHAPE_FOLDER_ID', folder.getId());
+  return folder;
+}
+// Cache entries are {g: geometry or 0 for "no shape", t: saved time}. Entries
+// saved by earlier versions are a bare geometry with no time, so they refresh.
+function isFresh_(entry) {
+  return !!(entry && entry.t && Date.now() - entry.t < APP.SHAPE_MAX_AGE_DAYS * 86400000);
+}
+function shapeOf_(entry) {
+  if (!entry) return null;
+  if (entry.t !== undefined) return entry.g || null;
+  return entry.type ? entry : null;
+}
+
+function readCache_(fips) {
+  var files = shapeFolder_().getFilesByName('shapes_' + fips + '.json');
+  if (!files.hasNext()) return {};
+  try { return JSON.parse(files.next().getBlob().getDataAsString()); } catch (e) { return {}; }
+}
+function writeCache_(fips, obj) {
+  var folder = shapeFolder_(), name = 'shapes_' + fips + '.json';
+  var files = folder.getFilesByName(name), body = JSON.stringify(obj);
+  if (files.hasNext()) files.next().setContent(body);
+  else folder.createFile(name, body, 'application/json');
+}
+
+/** Run by hand to clear saved shapes (for example after changing SIMPLIFY). */
+function resetShapeCache() {
+  var it = shapeFolder_().getFiles();
+  while (it.hasNext()) it.next().setTrashed(true);
+}
+
+function fmtDate_(d) {
+  return d instanceof Date ? Utilities.formatDate(d, 'America/Chicago', 'yyyy-MM-dd') : String(d || '');
+}
